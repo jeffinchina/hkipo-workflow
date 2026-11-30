@@ -98,6 +98,39 @@ class MobileTests(unittest.TestCase):
         with self.store.connect() as c:self.assertEqual(c.execute('SELECT event_id FROM reply_reminders WHERE message_id=?',(mid,)).fetchone()[0],self.event['event_id'])
         with self.assertRaises(DeliveryError):self.flow.send_reminder(self.event['event_id'])
         self.assertEqual(len(self.sent),1)
+    def test_multiple_recipients_receive_reminder_but_cannot_author_replies(self):
+        from unittest.mock import Mock
+        recipients=['reader@example.test','second@example.test']
+        self.config['email']['recipients']=recipients
+        sender=Mock(wraps=self.smtp)
+        self.flow.smtp_sender=sender
+        first=self.flow.send_reminder(self.event['event_id'],authorized=True)
+        _,msg,target=sender.call_args.args
+        self.assertEqual(target,recipients)
+        self.assertEqual([a.addr_spec for a in msg['To'].addresses],recipients)
+        self.assertEqual(str(msg['Reply-To']),DEFAULT_RECIPIENT)
+        self.assertNotIn('reader@example.test',self.store.allowed)
+        reply=EmailMessage()
+        reply['From']='reader@example.test';reply['Message-ID']='<reader-reply@example.test>'
+        reply['In-Reply-To']=first['message_id']
+        reply.set_content('标题: 未授权作者\n正文:\n不能入稿\n【正文结束】')
+        result=self.store.ingest(reply.as_bytes(),authenticated_sender='reader@example.test')
+        self.assertEqual(result['status'],'rejected')
+        self.config['email']['recipients'].append('third@example.test')
+        self.assertEqual(self.flow.send_reminder(self.event['event_id'],authorized=True)['status'],'already_confirmed')
+        self.assertEqual(sender.call_count,1)
+    def test_multiple_recipients_receive_draft_status_receipt(self):
+        from unittest.mock import Mock
+        row=self.reply();self.process(row,thumb_media_id='cover',layout_approved=True)
+        recipients=['reader@example.test','second@example.test']
+        self.config['email']['recipients']=recipients
+        sender=Mock(wraps=self.smtp)
+        self.flow.smtp_sender=sender
+        self.assertEqual(self.flow.send_receipt(row['raw_hash'],authorized=True)['status'],'confirmed')
+        _,msg,target=sender.call_args.args
+        self.assertEqual(target,recipients)
+        self.assertEqual([a.addr_spec for a in msg['To'].addresses],recipients)
+        self.assertNotIn('reader@example.test',self.store.allowed)
     def test_smtp_unknown_persisted_no_resend_after_restart(self):
         def timeout(*args):self.sent.append('attempt');raise TimeoutError('synthetic-secret')
         self.flow.smtp_sender=timeout

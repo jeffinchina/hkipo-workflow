@@ -10,6 +10,7 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import re
 import smtplib
 import uuid
 from urllib.parse import urlencode, urlsplit
@@ -32,6 +33,39 @@ class BeforeArticleDelivery(DeliveryError):
 def sha(data):return hashlib.sha256(data).hexdigest()
 def fingerprint(value):return sha(json.dumps(value,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode())
 def read_json(path):return json.loads(Path(path).read_text(encoding='utf-8'))
+
+
+def email_recipients(config, recipient=None):
+    """Resolve delivery recipients without changing the author reply allowlist.
+
+    An explicit recipient overrides private email.recipients. Keep the original
+    single-address default for existing installations and delivery keys.
+    """
+    value = recipient if recipient is not None else config.get('recipients', DEFAULT_RECIPIENT)
+    values = [value] if isinstance(value, str) else value
+    if not isinstance(values, (list, tuple)) or not values or len(values) > 100:
+        raise DeliveryError('invalid_recipient')
+    result = []
+    seen = set()
+    for address in values:
+        if (not isinstance(address, str)
+                or any(ord(char) < 33 or ord(char) == 127 or char in '\"\\' for char in address)
+                or not re.fullmatch(r'[^@\s,<>;:()\[\]]+@[^@\s,<>;:()\[\]]+', address)):
+            raise DeliveryError('invalid_recipient')
+        folded = address.casefold()
+        if folded not in seen:
+            seen.add(folded)
+            result.append(address)
+    return result
+
+
+def recipient_target(recipients):
+    """Preserve the single-recipient sender interface for existing adapters."""
+    return recipients[0] if len(recipients) == 1 else list(recipients)
+
+
+def recipient_header(recipients):
+    return ', '.join(recipients)
 
 
 def personal_qr_source():
@@ -125,12 +159,13 @@ def verify_release(release):
 
 def smtp_send(config,message,recipient):
     """Distinguish a connection/login failure from uncertainty after sendmail."""
+    recipients=email_recipients({},recipient)
     attempted=False;accepted=False
     try:
         with smtplib.SMTP_SSL(config['smtp_host'],int(config['smtp_port']),timeout=30) as smtp:
             smtp.login(config['user'],config['password'])
             attempted=True
-            refused=smtp.sendmail(config['user'],[recipient],message.as_bytes(policy=SMTP))
+            refused=smtp.sendmail(config['user'],recipients,message.as_bytes(policy=SMTP))
             if refused:raise DeliveryError('smtp_recipient_refused')
             accepted=True
     except DeliveryError:raise
@@ -238,16 +273,17 @@ class Deliverer:
         removed=self.store.release_unsent_delivery(key)
         return {'status':'retryable' if removed else 'needs_reconciliation','delivery_key':key,'error':reason}
 
-    def email(self,release,recipient=DEFAULT_RECIPIENT,*,subject_prefix=''):
+    def email(self,release,recipient=None,*,subject_prefix=''):
         frozen=verify_release(release)
-        if not isinstance(recipient,str) or '\n' in recipient or '\r' in recipient or recipient.count('@')!=1:raise DeliveryError('invalid_recipient')
         if not isinstance(subject_prefix,str) or len(subject_prefix)>60 or '\n' in subject_prefix or '\r' in subject_prefix:raise DeliveryError('invalid_subject_prefix')
         cfg=self.config.get('email',{})
+        recipients=email_recipients(cfg,recipient)
+        target=recipient_target(recipients)
         if not all(cfg.get(k) for k in ('smtp_host','smtp_port','user','password')):raise DeliveryError('email_configuration_incomplete')
         subject=subject_prefix+frozen['article']['title']
         payload={'title':subject,'text':frozen['text'],'html':frozen['html'],'docx_sha256':sha(frozen['files']['article.docx'])}
-        key=fingerprint([frozen['event_id'],'email',recipient,payload])
-        message=EmailMessage(policy=SMTP);message['From']=cfg['user'];message['To']=recipient
+        key=fingerprint([frozen['event_id'],'email',recipient_target(sorted(recipients,key=str.casefold)),payload])
+        message=EmailMessage(policy=SMTP);message['From']=cfg['user'];message['To']=recipient_header(recipients)
         message['Subject']=subject;message['Message-ID']=f'<hkipo-{key}@local.invalid>'
         message.set_content(frozen['text'])
         body=frozen['html'];qr_source=personal_qr_source()
@@ -263,7 +299,7 @@ class Deliverer:
         prior=self._reserve(key,frozen['event_id'],'email')
         if prior:return prior
         try:
-            receipt=self.smtp_sender(cfg,message,recipient)
+            receipt=self.smtp_sender(cfg,message,target)
             if not isinstance(receipt,dict) or receipt.get('smtp_accepted') is not True or not receipt.get('message_id'):raise DeliveryError('smtp_receipt_invalid')
             safe_receipt={'message_id':str(receipt['message_id']),'smtp_accepted':True,'payload_sha256':fingerprint(payload)}
             self.store.finish_delivery(key,'confirmed',safe_receipt)

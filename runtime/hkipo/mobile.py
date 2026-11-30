@@ -12,7 +12,8 @@ import json
 import re
 from pathlib import Path
 from .delivery import (DEFAULT_RECIPIENT, DeliveryError, WeChatClient,
-                       fingerprint, smtp_send, upload_personal_qr, wechat_body_preview)
+                       email_recipients, fingerprint, recipient_header, recipient_target,
+                       smtp_send, upload_personal_qr, wechat_body_preview)
 from .render import article_html, article_text
 from .models import utcnow
 
@@ -80,10 +81,13 @@ class MobileWorkflow:
         email=self.config.get('email',{})
         sender=email.get('user','')
         if sender.casefold() not in self.replies.allowed:raise DeliveryError('reply_mailbox_must_be_author_account')
+        recipients=email_recipients(email)
+        # Keep the existing reminder identity when recipients are added: a
+        # configuration update must not resend every historical reminder.
         key=fingerprint(['allotment-reminder',event,email.get('user'),DEFAULT_RECIPIENT])
         mid=f'<hkipo-reply-{key}@local.invalid>'
         msg=EmailMessage(policy=SMTP)
-        msg['From']=sender;msg['To']=DEFAULT_RECIPIENT;msg['Reply-To']=sender
+        msg['From']=sender;msg['To']=recipient_header(recipients);msg['Reply-To']=sender
         label='【流程验收·历史回放】' if event.get('replay') is True else {'allotment_writing':'【出签写作提醒】','allotment_notice':'【股份分配公告】','exception_notice':'【发行变动公告】','grey_analysis':'【暗盘分析】'}.get(event.get('notification_kind'),'【出签资料】')
         msg['Subject']=f"{label}{event['issuer']} {event['stock_code']}"
         msg['Message-ID']=mid
@@ -114,7 +118,7 @@ class MobileWorkflow:
             c.execute('INSERT INTO mobile_alerts VALUES(?,?,?,?,NULL)',(key,event_id,mid,'unknown'))
         self.replies.remember_reminder(msg.as_bytes(),event_id)
         try:
-            receipt=self.smtp_sender(self.config['email'],msg,DEFAULT_RECIPIENT)
+            receipt=self.smtp_sender(self.config['email'],msg,recipient_target(email_recipients(self.config['email'])))
             if receipt.get('smtp_accepted') is not True or receipt.get('message_id')!=mid:raise DeliveryError('invalid_reminder_receipt')
             with self.replies.connect() as c:
                 c.execute('BEGIN IMMEDIATE')
@@ -275,8 +279,9 @@ class MobileWorkflow:
         if row is None:return {'status':'draft_not_confirmed'}
         cfg=self.config.get('email',{})
         if not all(cfg.get(k) for k in ('smtp_host','smtp_port','user','password')):raise DeliveryError('email_configuration_incomplete')
+        recipients=email_recipients(cfg)
         mid=f'<hkipo-status-{raw_hash}@local.invalid>'
-        msg=EmailMessage(policy=SMTP);msg['From']=cfg['user'];msg['To']=DEFAULT_RECIPIENT;msg['Reply-To']=cfg['user']
+        msg=EmailMessage(policy=SMTP);msg['From']=cfg['user'];msg['To']=recipient_header(recipients);msg['Reply-To']=cfg['user']
         msg['Message-ID']=mid;msg['In-Reply-To']=row['message_id']
         with self.replies.connect() as c:
             roots=[r[0] for r in c.execute('SELECT message_id FROM reply_reminders WHERE event_id=? ORDER BY rowid DESC LIMIT 1',(row['event_id'],))]
@@ -290,7 +295,7 @@ class MobileWorkflow:
             c.execute('INSERT INTO mobile_status_mail VALUES(?,?,?)',(raw_hash,mid,'unknown'))
         self.replies.remember_reminder(msg.as_bytes(),row['event_id'])
         try:
-            receipt=self.smtp_sender(cfg,msg,DEFAULT_RECIPIENT)
+            receipt=self.smtp_sender(cfg,msg,recipient_target(recipients))
             if receipt.get('smtp_accepted') is not True or receipt.get('message_id')!=mid:raise DeliveryError('invalid_status_receipt')
             with self.replies.connect() as c:
                 c.execute('BEGIN IMMEDIATE')

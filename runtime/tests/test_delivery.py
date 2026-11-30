@@ -46,6 +46,36 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.d.email(self.release)['status'],'needs_reconciliation')
         self.article['blocks'][0]['text']='新正文';self.release=self.make_release()
         self.assertEqual(self.d.email(self.release)['status'],'needs_reconciliation');self.assertEqual(self.smtp.call_count,1)
+    def test_configured_recipients_in_body_header_and_envelope_with_stable_order_key(self):
+        recipients=['author@example.test','reader@example.test']
+        self.config['email']['recipients']=recipients
+        self.assertEqual(self.d.email(self.release)['status'],'confirmed')
+        _,msg,target=self.smtp.call_args.args
+        self.assertEqual(target,recipients)
+        self.assertEqual([a.addr_spec for a in msg['To'].addresses],recipients)
+        self.config['email']['recipients']=list(reversed(recipients))
+        self.assertEqual(self.d.email(self.release)['status'],'already_confirmed')
+        self.assertEqual(self.smtp.call_count,1)
+    def test_explicit_recipient_overrides_configured_list(self):
+        self.config['email']['recipients']=['author@example.test','reader@example.test']
+        self.assertEqual(self.d.email(self.release,recipient='override@example.test')['status'],'confirmed')
+        _,msg,target=self.smtp.call_args.args
+        self.assertEqual(target,'override@example.test')
+        self.assertEqual(str(msg['To']),'override@example.test')
+    def test_configured_recipient_works_without_default_recipient(self):
+        self.config['email']['recipients']=['configured@example.test']
+        with patch('hkipo.delivery.DEFAULT_RECIPIENT',''):
+            self.assertEqual(self.d.email(self.release)['status'],'confirmed')
+        _,msg,target=self.smtp.call_args.args
+        self.assertEqual(target,'configured@example.test')
+        self.assertEqual(str(msg['To']),'configured@example.test')
+    def test_uncertain_multi_recipient_delivery_is_not_retried(self):
+        self.config['email']['recipients']=['author@example.test','reader@example.test']
+        self.smtp.side_effect=DeliveryError('smtp_recipient_refused')
+        self.assertEqual(self.d.email(self.release)['status'],'needs_reconciliation')
+        self.config['email']['recipients'].append('another@example.test')
+        self.assertEqual(self.d.email(self.release)['status'],'needs_reconciliation')
+        self.assertEqual(self.smtp.call_count,1)
     def test_mutated_docx_and_missing_attachment_block(self):
         path=Path(self.release['output_dir'])/'article.docx';path.write_bytes(b'tampered')
         with self.assertRaises(DeliveryError):self.d.email(self.release)

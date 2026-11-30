@@ -2,6 +2,8 @@
 
 本模块把既有监控、原响应留证、PDF下载、窄规则分类与worker接起来；无import启动、副作用发送、launchd安装。默认`enable_writer=False`。没有给SMTP/微信/下载器注入代理；`writer_options={'settings_path': '/absolute/local-settings.json'}`仅透传既有writer。
 
+启用正式招股通知后，每个发行期保留立即提醒，并在香港时间开售日 07:15、08:45 各发一次定时提醒。提醒独立于写作进程运行，各时段独立去重，首次发现前错过的时段不集中补发。定时信在发出时检查该发行期最新写作状态，说明等待资料、写作/审核、额度暂停、排版验收或投递情况；当前成稿通过内容审核并重新核验后，全文放入邮件正文。邮件从私有配置读取收件人数组，接收邮件不改变作者回复授权。
+
 ```python
 from hkipo.service import ServiceSettings, LocalService
 settings = ServiceSettings(

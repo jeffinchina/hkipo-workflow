@@ -38,6 +38,20 @@ class NoticesTests(unittest.TestCase):
             self.assertEqual(c.execute('SELECT count(DISTINCT event_id) FROM reply_reminders').fetchone()[0],1)
         NoticeBridge(self.flow,self.store).send_due(datetime(2026,11,20,19,tzinfo=HK))
         self.assertEqual(len(self.sent),2)
+    def test_configured_recipients_receive_notice_without_changing_author_allowlist(self):
+        from unittest.mock import Mock
+        recipients=['author@example.test','reader@example.test']
+        self.flow.config['email']['recipients']=recipients
+        sender=Mock(wraps=self.smtp)
+        self.flow.smtp_sender=sender
+        self.bridge.send_due(datetime(2026,11,20,17,tzinfo=HK))
+        _,msg,target=sender.call_args.args
+        self.assertEqual(target,recipients)
+        self.assertEqual([a.addr_spec for a in msg['To'].addresses],recipients)
+        self.assertNotIn('reader@example.test',self.replies.allowed)
+        self.flow.config['email']['recipients'].append('another@example.test')
+        self.bridge.send_due(datetime(2026,11,20,17,tzinfo=HK))
+        self.assertEqual(sender.call_count,1)
     def test_crash_after_confirmed_repairs_calendar_and_thread(self):
         self.bridge.send_due(datetime(2026,11,20,17,tzinfo=HK))
         with self.store._db() as c: c.execute("UPDATE writing_reminders SET status='unknown' WHERE slot='16:30'")

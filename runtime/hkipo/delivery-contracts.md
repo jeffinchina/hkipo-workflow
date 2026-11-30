@@ -2,7 +2,7 @@
 
 `Deliverer(store, config_path=显式私有JSON路径)`；测试可传`config=内存字典,smtp_sender=fake,wechat_client=fake`。不隐式读原配置、不读.wx_token.json、不写token缓存。实际发送为调用者的显式操作，无import副作用。
 
-- `email(release,recipient='recipient@example.invalid')`：同bundle文章纯文本+HTML正文，强制article.docx附件。配置email含smtp_host/smtp_port/user/password。
+- `email(release,recipient=None)`：同bundle文章纯文本+HTML正文，强制article.docx附件。默认读取私有配置 `email.recipients` 收件人数组，未配置时使用 `HKIPO_RECIPIENT`；显式 recipient 可覆盖。配置email含smtp_host/smtp_port/user/password。提醒、分析、手机回执和暗盘邮件共用收件人列表；接收邮件不授予作者回复权限。
 - `draft(release,thumb_media_id=None,cover_path=None,cover_authorized=False,update_existing=False)`：只草稿，配置wechat含appid/appsecret。必须显式封面永久素材ID，或经授权本地cover；否则needs_cover、完全不请求API。正文现由render产生纯文字HTML，无自动旧图。已有同event/account confirmed草稿且新payload不同，必须update_existing=True才能draft/update原media_id；未开启时返回update_requires_explicit_request。
 - 返回status：confirmed / already_confirmed / needs_reconciliation / needs_cover / update_requires_explicit_request。预检失败抛仅含安全码的DeliveryError。format_ui_verified永远False，API回执不能证明平台最终排版。
 

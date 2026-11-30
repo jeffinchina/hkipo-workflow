@@ -383,7 +383,8 @@ def _offer_notice_process(settings):
         if not acquired:return
         try:
             notice=OfferNotices(service.store,service.root/'classification',service.settings.offer_notice_config,
-                                datetime.fromisoformat(service.settings.offer_notice_enabled_since))
+                                datetime.fromisoformat(service.settings.offer_notice_enabled_since),
+                                research_root=service.root/'research')
             result=notice.cycle()
         except Exception:
             result={'attention':['offer_notice_cycle_failed'],'results':[]}

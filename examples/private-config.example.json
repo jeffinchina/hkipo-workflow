@@ -1,5 +1,6 @@
 {
   "email": {
+    "recipients": ["recipient@example.invalid", "another@example.invalid"],
     "smtp_host": "smtp.example.invalid",
     "smtp_port": 465,
     "imap_host": "imap.example.invalid",

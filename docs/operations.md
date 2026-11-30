@@ -40,7 +40,9 @@ python -m hkipo watch --config config/service.json --classify --work --enable-wr
 
 披露易整段查询异常时，先检查独立来源，再按香港日期分段重试。分段中可核实的公告仍可入队；原扫描水位和告警会保留到覆盖缺口补齐。
 
-启用招股提醒时，在 `config/service.json` 填入 `offer_notice_config`（例如 `private/config.json`）和带时区的 `offer_notice_enabled_since`（启用时间）。设置 `HKIPO_RECIPIENT` 后，以 `watch --classify --work --enable-writer` 运行。提醒以港交所正式招股时间表为准，同一发行期只发送一次，写作独立运行。切换前已发现的项目不会自动补发。启用后如因暂时故障错过当天，在已核实的完整认购窗口内可补发并标注原开售日。
+启用招股提醒时，在 `config/service.json` 填入 `offer_notice_config`（例如 `private/config.json`）和带时区的 `offer_notice_enabled_since`（启用时间），以 `watch --classify --work --enable-writer` 运行。提醒以港交所正式招股时间表为准，每只新股立即通知，并在开售日香港时间 07:15、08:45 各增加一次提醒（与北京时间相同）；各时段独立去重，写作独立运行。切换前已发现的项目不会自动补发。立即通知如因暂时故障错过当天，在已核实的完整认购窗口内可补发并标注原开售日。定时提醒仅覆盖开售当天，首次发现前已过的时段不集中补发；已登记时段遇到发送前故障，会在下个时段前或当天结束前重试。
+
+两封定时提醒在实际发送时读取当前发行期的最新写作记录，说明尚未开始、等待资料、写作/审核中、额度暂停、待排版验收或已投递等状态。通过内容审核的当前成稿会重新核验并全文放入邮件正文；正在修改或尚未通过审核的稿件不会冒充成稿。Word 排版验收及公众号私有草稿状态另行说明，不影响定时文字提醒。
 
 ## 3. Word 与手机排版验收
 
@@ -60,6 +62,8 @@ npx playwright install chromium
 手机邮件流程还要求 `private/approved-template.json`：由实际模板预览验收产生，包含 `template_sha256` 和 `local_visual_confirmed: true`。指纹通过 `hkipo.mobile_layout.template_fingerprint()` 计算；必须先检查真实模板及公众号草稿呈现，再记录通过。样式、图片或模板变化后需要重新验收，仓库不提供现成的“已通过”凭据。
 
 ## 4. 邮件、公众号草稿与手机回复
+
+在私有配置的 `email.recipients` 中填写收件人数组，例如 `["reader@example.invalid", "another@example.invalid"]`。招股提醒、分析、暗盘、出签提醒和状态回执均使用该列表；原有单收件人环境变量 `HKIPO_RECIPIENT` 仍作为未配置列表时的兜底。新增收件人仅接收邮件，不自动取得手机回复的作者权限。真实邮箱只存于本机私有配置，不入库。
 
 先保持 `enable_deliveries: false`，检查准备结果。部署验收可用 `acceptance_mode` 和明确的 `accepted_event_ids` 仅处理所选事件；不要批量重放历史记录。真实邮件与草稿链路验收后，再按需启用投递，并设置 publisher 的 `production_accepted: true`。
 

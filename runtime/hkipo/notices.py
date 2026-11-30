@@ -7,7 +7,7 @@ from email.message import EmailMessage
 from email.policy import SMTP
 import json
 import re
-from .delivery import DEFAULT_RECIPIENT, DeliveryError, fingerprint
+from .delivery import DeliveryError, email_recipients, fingerprint, recipient_header, recipient_target
 from .models import canonical_url
 
 KINDS = {'allotment_writing', 'allotment_notice', 'exception_notice', 'grey_analysis'}
@@ -63,6 +63,7 @@ class NoticeBridge:
             raise DeliveryError('reply_mailbox_must_be_author_account')
         if not all(cfg.get(k) for k in ('smtp_host', 'smtp_port', 'user', 'password')):
             raise DeliveryError('email_configuration_incomplete')
+        recipients = email_recipients(cfg)
         key = self.delivery_key(event['event_id'], notice_id)
         mid = '<hkipo-notice-' + key + '@local.invalid>'
         with self.flow.replies.connect() as c:
@@ -74,13 +75,13 @@ class NoticeBridge:
                 return dict(status='already_confirmed' if prior[0] == 'confirmed' else 'needs_reconciliation', delivery_key=key, message_id=mid)
             c.execute('INSERT INTO mobile_alerts VALUES(?,?,?,?,NULL)', (key, event['event_id'], mid, 'unknown'))
         msg = EmailMessage(policy=SMTP)
-        msg['From'] = cfg['user']; msg['To'] = DEFAULT_RECIPIENT; msg['Reply-To'] = cfg['user']
+        msg['From'] = cfg['user']; msg['To'] = recipient_header(recipients); msg['Reply-To'] = cfg['user']
         msg['Subject'] = subject; msg['Message-ID'] = mid
         msg.set_content(text + '\n\n' + event['issuer'] + '（' + event['stock_code'] + '）\n发行期：' + event['episode'] + '\n来源：' + event['source_url'] + '\n来源时间：' + event['source_time'] +
                         '\n\n请回复标题、完整正文及可选图片，仅生成本人公众号草稿。\n标题：填写标题\n正文：\n填写完整正文\n【正文结束】\n')
         self.flow.replies.remember_reminder(msg.as_bytes(), event['event_id'])
         try:
-            receipt = self.flow.smtp_sender(cfg, msg, DEFAULT_RECIPIENT)
+            receipt = self.flow.smtp_sender(cfg, msg, recipient_target(recipients))
             if receipt.get('smtp_accepted') is not True or receipt.get('message_id') != mid:
                 raise DeliveryError('invalid_notice_receipt')
             with self.flow.replies.connect() as c:
