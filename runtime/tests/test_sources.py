@@ -132,6 +132,35 @@ class TitleExclusionTests(unittest.TestCase):
                 parse_title_json(self.altered(**change))
         self.assertEqual(title_evidence(self.altered(LONG_TEXT='上市文件 - [發售以供認購]')),[])
 
+    def test_code_less_debt_programme_circular_placeholder_keeps_equity_intake_complete(self):
+        circular = dict(self.rows[0], NEWS_ID='12428058', STOCK_CODE='', STOCK_NAME='',
+                        LONG_TEXT='債券及結構性產品 - [發行通函 - 債務證券發行計劃]',
+                        TITLE='發行人剛在本網站英文版面發布一項公告，相應中文版本或會／或不會在本版面發布。',
+                        FILE_TYPE='HTM', DATE_TIME='27/11/2026 12:09',
+                        FILE_LINK='/listedco/listconews/sehk/2026/1127/2026112700240_c.htm')
+        equity = dict(circular, NEWS_ID='12429760', STOCK_CODE='00977', STOCK_NAME='酷芯',
+                      LONG_TEXT='上市文件 - [發售以供認購]', TITLE='全球發售',
+                      FILE_TYPE='PDF', DATE_TIME='30/11/2026 06:12',
+                      FILE_LINK='/listedco/listconews/sehk/2026/1130/2026113000010_c.pdf')
+        raw = json.dumps(dict(self.data, result=[circular, equity],
+                              recordCnt=2, loadedRecord=2, hasNextRow=False))
+        client = Mock(); client.get.return_value=raw
+        now=datetime(2026,11,30,tzinfo=timezone.utc)
+        result=TitleSearchSource(client).fetch(now,now)
+        self.assertTrue(result.complete)
+        self.assertEqual(result.count,2)
+        self.assertEqual([event.stock_code for event in result.events],['00977'])
+        self.assertEqual([item.stock_code for item in title_evidence(raw)],['00977'])
+        self.assertIn('12428058',result.evidence)
+        self.assertIn('non-IPO debt issuance programme circular',result.evidence)
+        self.assertEqual(result.responses[0]['body'],raw)
+        for changes in ({'STOCK_CODE':'00977'}, {'STOCK_NAME':'issuer'},
+                        {'LONG_TEXT':'上市文件 - [發售以供認購]'},
+                        {'FILE_LINK':'https://evil.example/not-a-notice.htm'}):
+            with self.subTest(changes=changes),self.assertRaises(SourceError):
+                parse_title_json(json.dumps(dict(self.data,result=[dict(circular,**changes)],
+                                                recordCnt=1,loadedRecord=1,hasNextRow=False)))
+
     def test_exclusions_still_validate_date_url_fields_and_counts(self):
         for change in ({'DATE_TIME':'bad'},{'FILE_LINK':'https://evil.example/doc.pdf'}):
             with self.subTest(change=change),self.assertRaises(SourceError):

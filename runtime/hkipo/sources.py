@@ -171,6 +171,8 @@ def title_row_exclusion(row):
     category = re.sub(r'\s+', '', unescape(str(row.get('LONG_TEXT', ''))))
     if category == '債券及結構性產品-[上市通告-債務證券發行計劃]':
         return 'non-IPO debt issuance programme notice'
+    if category == '債券及結構性產品-[發行通函-債務證券發行計劃]':
+        return 'non-IPO debt issuance programme circular'
     if (category.startswith('債券及結構性產品-[') and '基礎上市文件' in category
             and any(kind in category for kind in ('牛熊證', '衍生權證'))):
         return 'non-IPO structured-product base listing document'
