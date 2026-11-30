@@ -7,9 +7,14 @@ class OfferEditorialTests(unittest.TestCase):
         blocks=[{'role':'hook','text':'一句行业看点。'}]
         for title in SECTIONS:
             blocks.append({'role':'heading','text':title})
+            if title==SECTIONS[0]:blocks.append({'role':'paragraph','text':'示例科技股份有限公司成立于2011年，总部位于安徽合肥，主要提供芯片产品。'})
             if title==SECTIONS[1]:blocks.extend([{'role':'heading','text':'营收'},{'role':'paragraph','text':'2025年：1亿人民币'},{'role':'heading','text':'净亏损'},{'role':'paragraph','text':'2025年：亏损0.1亿'}])
-            if title==SECTIONS[2]:blocks.extend({'role':'field','text':k+'：'+('香港初始1万手' if k=='发行数量' else '测试')} for k in FIELDS)
-        return {'kind':'offer','article':{'blocks':blocks},'facts':[{'key':k,'status':'supported'} for k in CORE_FIELDS['offer']]}
+            if title==SECTIONS[2]:
+                values={'发行数量':'香港初始1万手','绿鞋':'有','基石':'无'}
+                blocks.extend({'role':'field','text':k+'：'+values.get(k,'测试')} for k in FIELDS)
+        facts=[{'key':k,'status':'supported'} for k in CORE_FIELDS['offer']]
+        next(f for f in facts if f['key']=='issuer_legal_name')['value']='示例科技股份有限公司'
+        return {'kind':'offer','article':{'blocks':blocks},'facts':facts}
     def check(self,b):return apply_offer_editorial({'pass':True,'blocking':[]},b)
     def test_valid_structure_does_not_replace_fact_check(self):
         b=self.bundle();self.assertTrue(self.check(b)['pass'])
@@ -53,3 +58,73 @@ class OfferEditorialTests(unittest.TestCase):
         b=self.bundle()
         next(p for p in b['article']['blocks'] if p['text']=='营收')['text']='营收（人民币）'
         self.assertTrue(self.check(b)['pass'])
+
+    def test_basic_information_starts_with_legal_name_founding_year_and_headquarters(self):
+        b=self.bundle()
+        first=next(p for p in b['article']['blocks'] if p['text'].startswith('示例科技'))
+        first['text']='示例科技股份有限公司2011年成立，总部位于安徽合肥，主要提供芯片产品。'
+        self.assertTrue(self.check(b)['pass'])
+        for text in ('公司主要提供芯片产品。',
+                     '示例科技股份有限公司，总部位于安徽合肥，主要提供芯片产品。',
+                     '示例科技股份有限公司成立于2011年，主要提供芯片产品。',
+                     '示例科技股份有限公司主要提供芯片产品。成立于2011年，总部位于安徽合肥。'):
+            with self.subTest(text=text):
+                first['text']=text
+                result=self.check(b)
+                self.assertFalse(result['pass'])
+                self.assertTrue(any('basic information' in issue for issue in result['blocking']))
+
+    def test_legal_name_script_variants_are_left_to_independent_source_review(self):
+        b=self.bundle()
+        next(f for f in b['facts'] if f['key']=='issuer_legal_name')['value']='示例電子股份有限公司'
+        first=next(p for p in b['article']['blocks'] if p['text'].startswith('示例科技'))
+        first['text']='示例电子股份有限公司2011年成立，總部位於安徽合肥，主要提供芯片產品。'
+        self.assertTrue(self.check(b)['pass'])
+
+    def test_issuance_fields_have_no_sentence_period_and_keep_decimal_values(self):
+        b=self.bundle()
+        entry=next(p for p in b['article']['blocks'] if p['text'].startswith('入场费：'))
+        entry['text']='入场费：3535.30港元'
+        self.assertTrue(self.check(b)['pass'])
+        for value in ('入场费：3535.30港元。','入场费：3535.30港元.'):
+            with self.subTest(value=value):
+                entry['text']=value
+                self.assertTrue(any('sentence period' in issue for issue in self.check(b)['blocking']))
+
+    def test_verified_yes_no_rows_are_compact_but_disclosure_gaps_stay_honest(self):
+        b=self.bundle()
+        shoe=next(p for p in b['article']['blocks'] if p['text'].startswith('绿鞋：'))
+        shoe['text']='绿鞋：有，最多15%，可酌情行使'
+        self.assertFalse(self.check(b)['pass'])
+        shoe['text']='绿鞋：招股书未披露'
+        fact=next(f for f in b['facts'] if f['key']=='over_allotment')
+        fact.update(status='not_disclosed',basis='完整原文范围内未披露',evidence=[{'document_id':'fixture','pdf_page':1,'quote':'完整发行条款'}])
+        self.assertTrue(self.check(b)['pass'])
+        fact['status']='unresolved'
+        self.assertFalse(self.check(b)['pass'])
+
+    def test_cornerstones_with_names_require_combined_percentage(self):
+        b=self.bundle()
+        cornerstone=next(p for p in b['article']['blocks'] if p['text'].startswith('基石：'))
+        cornerstone['text']='基石：有，示例资本及甲基金，合计认购约16.1%（中位价）'
+        self.assertTrue(self.check(b)['pass'])
+        cornerstone['text']='基石：有，示例资本及甲基金'
+        self.assertFalse(self.check(b)['pass'])
+
+    def test_issuance_notes_belong_in_relevant_analysis_without_losing_fact_checks(self):
+        b=self.bundle()
+        index=next(i for i,p in enumerate(b['article']['blocks']) if p['text']==SECTIONS[3])
+        note={'role':'paragraph','text':'特殊价格安排影响本次估值，须按实际定价另核。'}
+        b['article']['blocks'].insert(index,note)
+        self.assertTrue(any('only its ten short fields' in issue for issue in self.check(b)['blocking']))
+        b['article']['blocks'].remove(note)
+        b['article']['blocks'].insert(index+1,note)
+        self.assertTrue(self.check(b)['pass'])
+        result=apply_offer_editorial({'pass':False,'blocking':['missing special price evidence']},b)
+        self.assertIn('missing special price evidence',result['blocking'])
+
+    def test_unknown_eleventh_issuance_field_cannot_bypass_ten_field_limit(self):
+        b=self.bundle()
+        index=next(i for i,p in enumerate(b['article']['blocks']) if p['text']==SECTIONS[3])
+        b['article']['blocks'].insert(index,{'role':'field','text':'预计上市：测试'})
+        self.assertTrue(any('exactly ten fields' in issue for issue in self.check(b)['blocking']))

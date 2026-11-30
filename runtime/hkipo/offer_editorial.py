@@ -11,15 +11,44 @@ READER_POLICY = '''
 不要把正确舍入判成数据错误，不要求正文展现所有精确值、计算参数、查证过程、借股/终止/稳价等一般条件。
 底稿遗漏仍须修复；正文未复述无实质影响的标准条件不是遗漏，不得据此blocking或强行加长正文。
 只有真正影响读者理解业务、利润质量、价格成本、货量、参与条件或核心结论的遗漏才阻断；每项指出具体误导后果。
-财务优先营收/未调整利润和一至两个关键问题，简短交代；陌生业务缩写首次用普通话说明实际产品或用途，能不用就不用。
-发行情况保留十项，一项一行。申购时间通常只写起止日期，影响读者操作的特殊时点才补。发行数量只写初始香港公开发售手数。
+基本情况的开头按「公司全称、成立年份、总部所在地、主要业务或产品」排列。首句写出公司全称、成立年份和总部，再介绍业务。
+成立年份与总部所在地分别留有正式原文事实及引文；经营创立年份、法律注册年份和改制年份须区分，总部不可拿注册地址代替。资料尚未确认时继续补源，不能为凑句式猜测。
+五个章节标题逐字使用「一、基本情况」「二、财务情况」「三、发行情况」「四、估值分析」「五、最后总结」，不要省略编号。
+基本情况默认一个自然段，身份之后直接用普通话解释业务和用途，不先堆术语再另起一段重复解释。
+财务按营收/未调整利润列年度短行，再接一个最新一期和全年盈亏预期的短段；其他指标只选最影响判断的一项，必要时再补一句。
+同币种在财务开头说明一次，年度各行不重复币种。默认不另列经调整利润，不主动加入实际与调整后指标的通用讨论；只有本篇实际使用该指标作估值或盈利质量比较时，才写必要数值和一句口径区别。
+利润原因、现金流、赎回负债重分类等均完整核验，但不逐项复述；只有省略会实质误导本篇盈利判断才写一句主因。相同判断不跨财务、估值和总结重复解释。
+陌生业务缩写首次用普通话说明实际产品或用途，能不用就不用。
+发行情况保留十项，一项一行，各行末尾不用中文句号或英文句点。申购时间通常只写起止日期，影响读者操作的特殊时点才补。发行数量只写初始香港公开发售手数。
+发行价格只列本次指示价或区间，每手股数、入场费和市值直接给数值、单位或区间，不附说明。常规时区、渠道截单、计算步骤、佣金征费组成和待定价格说明放底稿。
+发行部分只有十行，不另接条件分支或上市日期段落。特殊价格下调等确实改变判断时，在估值或总结对应处用一句说明一次，保留必要条件，不在价格字段展开。
+估值默认一短段，围绕最有用的一项指标或其适用性，不重复发行栏市值或财务数字。不依赖价格下调分支作判断时，不复述下调幅度、最低价格、协商程序和备选市值，完整留底稿即可；真正影响本篇成本判断的例外仍必须简短保留。
 发行方案用本次条款支持的最短表述。正式文件明确机制，或适用规则和本次条款足以在底稿中证明机制时，可以只写「B 机制」等已核实的简称。其余情况用一句话写准机制。
 发行方案避免重复初始手数、全球发行及国际配售，省去常规酌情分配流程。回拨倍数和数字上限只在改变判断时才写。引用条件上限时，保留最短的实质条件，使上限的适用范围清楚。
 来源和事实已核实后，若发行情况仍明显重复或堆砌常规条款，独立复核应给出 needs_revision，指出具体 block_index 和最短准确改法。合理措辞和长度可以变化。
-绿鞋默认只写有或无；基石默认有/无，有则机构与合计认购占比。完整适用条件、名单、分母在底稿核验。
+绿鞋结论核实后只写「有」或「无」；基石核实后写「无」或「有，机构名称，合计认购约X%」，必要价格口径用短括注。完整适用条件、名单、分母在底稿核验。
 「无」须有正式来源支持确实不存在。未核实或未披露的事实保持相应状态，资料缺口继续后台补源。
 独立核验不得读作者自评通过结论；全部事实和数字要准确，表达简洁不降低底稿核验要求。
 '''
+
+
+def basic_information_issues(blocks, facts):
+    if not blocks:
+        return ['editorial: basic information must open with legal company name, founding year and headquarters']
+    opening = blocks[0]['text'].strip().split('。', 1)[0]
+    # Check the visible ordering. Exact company identity, script variants,
+    # incorporation dates and the meaning of headquarters remain source-review
+    # decisions, rather than guesses based on a name or address string.
+    legal_name = facts.get('issuer_legal_name', {}).get('value', '').strip()
+    named_opening = bool(legal_name and opening.startswith(legal_name)) or bool(re.match(
+        r'.{2,100}?(?:股份有限公司|有限责任公司|有限責任公司|有限公司|Limited|LIMITED|Corporation|Inc\.?)(?=[（(，,于於成创創前\d\s])',
+        opening,
+    ))
+    founding = re.search(r'(?:成立|创立|創立|创办|創辦)[于於]?(?:18|19|20)\d{2}年|(?:18|19|20)\d{2}年(?:成立|创立|創立|创办|創辦)', opening)
+    headquarters = re.search(r'总部(?:位于|设于|设在|在)|總部(?:位於|設於|設在|在)', opening)
+    if not named_opening or not founding or not headquarters or founding.end() > headquarters.start():
+        return ['editorial: basic information must open with legal company name, founding year and headquarters']
+    return []
 
 
 def public_presentation_issues(blocks):
@@ -35,6 +64,7 @@ def public_presentation_issues(blocks):
 def apply_offer_editorial(report,bundle):
     if bundle.get('kind')!='offer':return report
     blocks=bundle['article']['blocks'];errors=public_presentation_issues(blocks)
+    facts={f['key']:f for f in bundle['facts']}
     indices=[]
     for title in SECTIONS:
         found=[i for i,b in enumerate(blocks) if b['role']=='heading' and b['text'].strip()==title]
@@ -44,19 +74,37 @@ def apply_offer_editorial(report,bundle):
     if len(indices)==5 and indices==sorted(indices):
         intro=[b for b in blocks[:indices[0]] if b['text'].strip()]
         if len(intro)!=1 or intro[0]['role']!='hook':errors.append('editorial: exactly one short hook before first section')
+        basic=[b for b in blocks[indices[0]+1:indices[1]] if b['text'].strip()]
+        errors.extend(basic_information_issues(basic, facts))
         financial=blocks[indices[1]+1:indices[2]]
         if not any(b['role']=='heading' and re.fullmatch(r'营收(?:[（(][^（）()]+[）)])?',b['text'].strip()) for b in financial):errors.append('editorial: separate revenue subheading required')
         # Profit yearly groups are a default, not a compulsory shape for every issuer.
         # The independent reviewer must still verify material profit/loss disclosure.
         if not any(re.search(r'利润|亏损|盈利',b['text']) for b in blocks[indices[1]+1:indices[4]]):errors.append('editorial: profit/loss disclosure missing')
         offering=blocks[indices[2]+1:indices[3]]
+        if any(b['role']!='field' for b in offering):
+            errors.append('editorial: issuance section contains only its ten short fields; move material analysis to valuation or conclusion')
+        fields=[b for b in offering if b['role']=='field']
+        if len(fields)!=len(FIELDS):
+            errors.append('editorial: issuance section must contain exactly ten fields')
+        for field in fields:
+            if field['text'].rstrip().endswith(('。','.')):
+                errors.append('editorial: issuance fields must not end with a sentence period')
+            if len(field['text'].splitlines()) != 1:
+                errors.append('editorial: each issuance field must occupy one logical line')
         labels=[b['text'].split('：',1)[0].strip() for b in offering if b['role']=='field']
         actual=[s for s in labels if s in FIELDS]
         if actual!=FIELDS:errors.append('editorial: ten issuance labels required once in canonical order')
         if any(s in labels for s in ('独家保荐人','联席保荐人','联合保荐人')):errors.append('editorial: label must be 保荐人')
         quantity=[b['text'] for b in offering if b['role']=='field' and b['text'].startswith('发行数量：')]
         if quantity and not re.search(r'\d[^：]*手',quantity[0]):errors.append('editorial: public offer quantity must include lots')
-    facts={f['key']:f for f in bundle['facts']}
+        values={field['text'].split('：',1)[0]:field['text'].split('：',1)[1].strip() for field in fields if '：' in field['text']}
+        if facts.get('over_allotment',{}).get('status')=='supported' and values.get('绿鞋') not in {'有','无'}:
+            errors.append('editorial: verified greenshoe field must be 有 or 无')
+        cornerstone=values.get('基石','')
+        if (facts.get('cornerstones',{}).get('status')=='supported' and cornerstone!='无'
+                and not (cornerstone.startswith('有') and re.search(r'\d(?:[\d.,]*\d)?\s*%',cornerstone))):
+            errors.append('editorial: verified cornerstone field needs 无 or 有 with names and combined subscription percentage')
     for key in CORE_FIELDS['offer']:
         if key not in facts or facts[key]['status']=='unresolved':errors.append('editorial: unresolved publication-critical field '+key)
         elif facts[key]['status'] in {'not_disclosed','not_applicable'} and (not facts[key].get('basis','').strip() or not facts[key].get('evidence')):
@@ -64,5 +112,5 @@ def apply_offer_editorial(report,bundle):
     # Preserve every existing fact, source, arithmetic and independent-review error.
     report['blocking'].extend(errors)
     report['pass']=not report['blocking']
-    report['editorial_policy']='offer-v3.1'
+    report['editorial_policy']='offer-v3.2'
     return report

@@ -47,6 +47,31 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(footer_blocks(article)[:4], blocks)
         self.assertIn("225px", article_html(article))
 
+    def test_offer_summary_keeps_plain_numbered_paragraphs_in_html_and_word(self):
+        from lxml import html
+        from hkipo.render_profile import LEGACY
+
+        article = {"title": "总结排版核验", "blocks": [
+            {"role": "opinion", "text": "1. 业务需要继续观察。", "fact_ids": []},
+            {"role": "paragraph", "text": "2. 香港公开发售初始6864手。", "fact_ids": ["f1"]}]}
+        profile = dict(LEGACY, numbered_items=True)
+        body = html.fragment_fromstring(article_html(article, footer=False, profile=profile), create_parent=True)
+        self.assertFalse(body.xpath('.//ol|.//li'))
+        self.assertEqual([p.text for p in body.xpath('.//p')], [b['text'] for b in article['blocks']])
+        self.assertTrue(all('text-align:left' in p.get('style') for p in body.xpath('.//p')))
+        ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp, 'summary.docx')
+            write_docx(article, destination, footer=False, profile=profile)
+            with zipfile.ZipFile(destination) as archive:
+                document = ET.fromstring(archive.read('word/document.xml'))
+        paragraphs = document.findall('w:body/w:p', ns)[1:]
+        self.assertEqual([''.join(p.itertext()) for p in paragraphs], [b['text'] for b in article['blocks']])
+        for paragraph in paragraphs:
+            self.assertIsNone(paragraph.find('w:pPr/w:numPr', ns))
+            self.assertIsNone(paragraph.find('w:pPr/w:pStyle', ns))
+            self.assertIsNone(paragraph.find('w:pPr/w:ind', ns))
+
     def test_docx_embeds_original_qr_centered_with_aspect_ratio(self):
         article = {"title": "例", "blocks": [{"role": "paragraph", "text": "正文"}]}
         with tempfile.TemporaryDirectory() as tmp:
