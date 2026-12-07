@@ -129,7 +129,7 @@ def apply_offer_editorial(report,bundle):
         # independent source review verifies the named listed leader, comparable
         # metric/period/profit basis, valuation date and the conclusion itself.
         if not (re.search(r'对比|相比|参照|相较|高于|低于|比较|相对', valuation)
-                and re.search(r'市盈率|市销率|市净率|\bP[ESB]\b|P/E|P/S|P/B|EV/EBITDA', valuation, re.I)
+                and re.search(r'市盈率|市销率|市净率|(?<![A-Za-z])P[ESB](?![A-Za-z])|P/E|P/S|P/B|EV/EBITDA', valuation, re.I)
                 and re.search(r'贵|便宜|合理|折让|溢价|低估|高估|不宜.*判断|难以.*判断|无法.*判断', valuation)):
             errors.append('editorial: valuation needs listed-leader comparison, a comparable metric and a price judgment; reviewer must verify evidence and comparability')
         summary=blocks[indices[4]+1:]

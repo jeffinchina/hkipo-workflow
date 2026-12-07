@@ -61,6 +61,19 @@ class OfferEditorialTests(unittest.TestCase):
         valuation['text']='公司已有利润，旺季库存消化值得留意，不能直接把上半年利润翻倍。'
         self.assertTrue(any('listed-leader comparison' in issue for issue in self.check(b)['blocking']))
 
+    def test_latin_valuation_metrics_can_touch_chinese_prose(self):
+        b=self.bundle()
+        valuation=next(p for p in b['article']['blocks'] if '已上市同行龙头' in p['text'])
+        for metric in ('静态PE约7.7—9.4倍','PS约2倍','PB约1倍','静态pe约8倍'):
+            with self.subTest(metric=metric):
+                valuation['text']=f'以已上市同行龙头作参照，{metric}，不算贵。'
+                result=self.check(b)
+                self.assertTrue(result['pass'],result['blocking'])
+        for metric in ('SCOPE','PSA','APB','PEERS'):
+            with self.subTest(metric=metric):
+                valuation['text']=f'以已上市同行龙头作参照，指标为{metric}，不算贵。'
+                self.assertTrue(any('listed-leader comparison' in issue for issue in self.check(b)['blocking']))
+
     def test_rating_follows_numbered_summary_and_rejects_other_numbers(self):
         b=self.bundle()
         rating=next(p for p in b['article']['blocks'] if p['role']=='rating')
