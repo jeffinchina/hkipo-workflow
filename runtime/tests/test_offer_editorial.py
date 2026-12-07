@@ -12,6 +12,12 @@ class OfferEditorialTests(unittest.TestCase):
             if title==SECTIONS[2]:
                 values={'发行数量':'香港初始1万手','绿鞋':'有','基石':'无'}
                 blocks.extend({'role':'field','text':k+'：'+values.get(k,'测试')} for k in FIELDS)
+            if title==SECTIONS[3]:blocks.append({'role':'paragraph','text':'相比已上市同行龙头，采用同年度利润口径的市盈率较低，价格有折让，但业务规模仍有差距。'})
+            if title==SECTIONS[4]:blocks.extend([
+                {'role':'opinion','text':'1. 业务容易理解。'},
+                {'role':'opinion','text':'2. 盈利质量仍需观察。'},
+                {'role':'opinion','text':'3. 货量安排值得关注。'},
+                {'role':'rating','text':'综合来看，增长值得留意，库存仍需消化，建议给个7分。'}])
         facts=[{'key':k,'status':'supported'} for k in CORE_FIELDS['offer']]
         next(f for f in facts if f['key']=='issuer_legal_name')['value']='示例科技股份有限公司'
         return {'kind':'offer','article':{'blocks':blocks},'facts':facts}
@@ -38,6 +44,36 @@ class OfferEditorialTests(unittest.TestCase):
     def test_extra_preface_not_hidden_as_disclaimer(self):
         b=self.bundle();b['article']['blocks'].insert(1,{'role':'disclaimer','text':'按历史时点记录。'})
         self.assertFalse(self.check(b)['pass'])
+
+    def test_hook_is_one_sentence_and_at_most_45_characters(self):
+        b=self.bundle()
+        hook=b['article']['blocks'][0]
+        for text in ('这是第一句。这是第二句。', '很'*45+'。'):
+            with self.subTest(text=text):
+                hook['text']=text
+                self.assertTrue(any('hook must be one sentence' in issue for issue in self.check(b)['blocking']))
+        hook['text']='产品能遮风挡雨，不知道上市抗寒能力怎么样。'
+        self.assertTrue(self.check(b)['pass'])
+
+    def test_valuation_cannot_be_replaced_with_growth_discussion(self):
+        b=self.bundle()
+        valuation=next(p for p in b['article']['blocks'] if '已上市同行龙头' in p['text'])
+        valuation['text']='公司已有利润，旺季库存消化值得留意，不能直接把上半年利润翻倍。'
+        self.assertTrue(any('listed-leader comparison' in issue for issue in self.check(b)['blocking']))
+
+    def test_rating_follows_numbered_summary_and_rejects_other_numbers(self):
+        b=self.bundle()
+        rating=next(p for p in b['article']['blocks'] if p['role']=='rating')
+        for text in ('综合来看，给个17分。', '综合来看，给个10.5分。', '利润增长20%，给个7分。', '给个7分，也可以给个8分。'):
+            with self.subTest(text=text):
+                rating['text']=text
+                self.assertFalse(self.check(b)['pass'])
+        rating['text']='综合来看，赛道普通，盈利尚可，建议评分7.5/10。'
+        self.assertTrue(self.check(b)['pass'])
+        b['article']['blocks'].remove(rating)
+        before=next(i for i,p in enumerate(b['article']['blocks']) if p['text'].startswith('3.'))
+        b['article']['blocks'].insert(before,rating)
+        self.assertTrue(any('must follow the numbered summary' in issue for issue in self.check(b)['blocking']))
     def test_public_rounding_keeps_full_internal_precision(self):
         b=self.bundle()
         next(p for p in b['article']['blocks'] if p['text']=='2025年：1亿人民币')['text']='2025年：7.96亿元人民币'

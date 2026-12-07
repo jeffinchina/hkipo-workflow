@@ -40,6 +40,20 @@ class QualityTests(unittest.TestCase):
         self.assertTrue(self.report()['pass'])
         self.assertFalse(self.report(False)['pass'])
 
+    def test_editorial_rating_is_opinion_without_inventing_pdf_numeric_facts(self):
+        self.bundle['article']['blocks'].append({'role':'rating','text':'综合来看，盈利尚可，建议给个7分。','fact_ids':[]})
+        self.assertTrue(self.report()['pass'])
+        self.assertFalse(self.report(False)['pass'])
+        rating=self.bundle['article']['blocks'][-1]
+        for text in ('建议给个17分。','营收增长20%，建议给个7分。','盈利增长，暂不评分。'):
+            with self.subTest(text=text):
+                rating['text']=text
+                self.assertFalse(self.report()['pass'])
+
+    def test_rating_does_not_create_another_numeric_opinion_bypass(self):
+        self.bundle['article']['blocks'].append({'role':'opinion','text':'利润增长20%，建议给个7分。','fact_ids':[]})
+        self.assertFalse(self.report()['pass'])
+
     def add_source_scoped_gap(self, status='not_disclosed'):
         self.bundle['facts'].append({'id': 'f20', 'key': 'replacement_offering_and_listing_dates',
             'value': '', 'items': [], 'unit': '', 'currency': '', 'period': '截至公告日期',

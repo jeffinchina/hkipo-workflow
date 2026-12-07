@@ -371,6 +371,11 @@ def validate_bundle(bundle, documents, review=None, *, visual_reviews=None, trus
             blocking.append(f'block {i}: factual role requires fact references; pure opinion must use opinion role')
         if block['role'] == 'opinion' and re.search(r'\d', text) and not block['fact_ids']:
             blocking.append(f'block {i}: numeric opinion without fact references')
+        if block['role'] == 'rating':
+            from .offer_editorial import rating_issues
+            if bundle['kind'] != 'offer':
+                blocking.append(f'block {i}: editorial rating is only available for offer conclusions')
+            blocking.extend(f'block {i}: {issue}' for issue in rating_issues(text))
     required_review = referenced | hard_ids
     # Reviewer checks the actual supported inputs as well as displayed derived IDs.
     to_check = list(referenced); expanded = set()

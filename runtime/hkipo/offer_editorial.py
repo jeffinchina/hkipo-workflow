@@ -4,6 +4,19 @@ from .contracts import CORE_FIELDS
 
 SECTIONS=['一、基本情况','二、财务情况','三、发行情况','四、估值分析','五、最后总结']
 FIELDS=['申购时间','发行价格','每手股数','入场费','发行数量','市值','绿鞋','发行方案','保荐人','基石']
+HOOK_MAX_CHARACTERS = 45
+RATING = re.compile(r'(?<![\d.])(?P<score>10(?:\.0)?|[0-9](?:\.[0-9])?)\s*(?:分|[/／]\s*10(?:\s*分)?)(?![\d.])')
+
+
+def rating_issues(text):
+    """Only the editorial score is exempt from numeric fact attribution."""
+    scores = list(RATING.finditer(text))
+    if len(scores) != 1:
+        return ['editorial: final rating must contain exactly one score from 0 to 10']
+    without_score = text[:scores[0].start()] + text[scores[0].end():]
+    if re.search(r'\d', without_score):
+        return ['editorial: rating contains another numeric claim; move factual numbers to a referenced block']
+    return []
 
 READER_POLICY = '''
 成稿显示与内部事实账本分开验收：原文精确值、引文、单位/期间/币种、完整名单与条件必须完整核实；
@@ -14,6 +27,7 @@ READER_POLICY = '''
 基本情况的开头按「公司全称、成立年份、总部所在地、主要业务或产品」排列。首句写出公司全称、成立年份和总部，再介绍业务。
 成立年份与总部所在地分别留有正式原文事实及引文；经营创立年份、法律注册年份和改制年份须区分，总部不可拿注册地址代替。资料尚未确认时继续补源，不能为凑句式猜测。
 五个章节标题逐字使用「一、基本情况」「二、财务情况」「三、发行情况」「四、估值分析」「五、最后总结」，不要省略编号。
+五节之前只放一个hook：一句短引言，目标15—30字，去空白后最多45字，只点一个最值得关注、有话题或争议的点，可轻微调侃；不堆逗号硬塞多点，不复述基本情况。
 基本情况默认一个自然段，身份之后直接用普通话解释业务和用途，不先堆术语再另起一段重复解释。
 财务按营收/未调整利润列年度短行，再接一个最新一期和全年盈亏预期的短段；其他指标只选最影响判断的一项，必要时再补一句。
 同币种在财务开头说明一次，年度各行不重复币种。默认不另列经调整利润，不主动加入实际与调整后指标的通用讨论；只有本篇实际使用该指标作估值或盈利质量比较时，才写必要数值和一句口径区别。
@@ -22,13 +36,16 @@ READER_POLICY = '''
 发行情况保留十项，一项一行，各行末尾不用中文句号或英文句点。申购时间通常只写起止日期，影响读者操作的特殊时点才补。发行数量只写初始香港公开发售手数。
 发行价格只列本次指示价或区间，每手股数、入场费和市值直接给数值、单位或区间，不附说明。常规时区、渠道截单、计算步骤、佣金征费组成和待定价格说明放底稿。
 发行部分只有十行，不另接条件分支或上市日期段落。特殊价格下调等确实改变判断时，在估值或总结对应处用一句说明一次，保留必要条件，不在价格字段展开。
-估值默认一短段，围绕最有用的一项指标或其适用性，不重复发行栏市值或财务数字。不依赖价格下调分支作判断时，不复述下调幅度、最低价格、协商程序和备选市值，完整留底稿即可；真正影响本篇成本判断的例外仍必须简短保留。
+估值默认一短段，先找同行读者较熟悉的已上市龙头作参照，说清新股相对偏贵、便宜或合理。优先同报告期、同利润口径PE；亏损股可用PS，不能用新股PS直接对龙头PE，也不能因有行业名气就忽视商业模式差异。两家公司、股价/估值时点、期间、币种换算、利润归属与调整口径和计算都须有来源，并说明关键可比边界。没有足够可比证据时输出needs_source/缺口，写清拟对比龙头的名称、所缺正式报告及报告期、所缺报价或汇率日期，便于上游实际补资料；不能只写增长预期代替估值，也不能猜龙头市值或倍数。
+不重复发行栏市值或财务数字。不依赖价格下调分支作判断时，不复述下调幅度、最低价格、协商程序和备选市值，完整留底稿即可；真正影响本篇成本判断的例外仍必须简短保留。
 发行方案用本次条款支持的最短表述。正式文件明确机制，或适用规则和本次条款足以在底稿中证明机制时，可以只写「B 机制」等已核实的简称。其余情况用一句话写准机制。
 发行方案避免重复初始手数、全球发行及国际配售，省去常规酌情分配流程。回拨倍数和数字上限只在改变判断时才写。引用条件上限时，保留最短的实质条件，使上限的适用范围清楚。
 来源和事实已核实后，若发行情况仍明显重复或堆砌常规条款，独立复核应给出 needs_revision，指出具体 block_index 和最短准确改法。合理措辞和长度可以变化。
 绿鞋结论核实后只写「有」或「无」；基石核实后写「无」或「有，机构名称，合计认购约X%」，必要价格口径用短括注。完整适用条件、名单、分母在底稿核验。
 「无」须有正式来源支持确实不存在。未核实或未披露的事实保持相应状态，资料缺口继续后台补源。
 独立核验不得读作者自评通过结论；全部事实和数字要准确，表达简洁不降低底稿核验要求。
+最后总结先列3—4个编号短条，再以一个rating角色段落给出一句综合点评和十分制建议评分。评分是编辑观点，不是PDF事实或情绪评分；有作者当次明确分数时优先采用，未给时可拟建议分数，不得伪造作者已给分或仓位。author_inputs_used只记真实授权/输入。rating段除评分外不夹带其他数字事实。评分之后可接一句有当次依据的市场提示，无依据则省略。
+正文bundle不手写点赞引流、标准风险提示或二维码；由统一渲染器追加一次。signature角色可保留署名，不能因此重复文末模块。
 '''
 
 
@@ -74,6 +91,8 @@ def apply_offer_editorial(report,bundle):
     if len(indices)==5 and indices==sorted(indices):
         intro=[b for b in blocks[:indices[0]] if b['text'].strip()]
         if len(intro)!=1 or intro[0]['role']!='hook':errors.append('editorial: exactly one short hook before first section')
+        elif len(re.sub(r'\s+', '', intro[0]['text'])) > HOOK_MAX_CHARACTERS or len(re.findall(r'[^。！？!?]+(?:[。！？!?]+|$)', intro[0]['text'].strip())) != 1:
+            errors.append('editorial: hook must be one sentence and at most 45 non-whitespace characters')
         basic=[b for b in blocks[indices[0]+1:indices[1]] if b['text'].strip()]
         errors.extend(basic_information_issues(basic, facts))
         financial=blocks[indices[1]+1:indices[2]]
@@ -105,6 +124,28 @@ def apply_offer_editorial(report,bundle):
         if (facts.get('cornerstones',{}).get('status')=='supported' and cornerstone!='无'
                 and not (cornerstone.startswith('有') and re.search(r'\d(?:[\d.,]*\d)?\s*%',cornerstone))):
             errors.append('editorial: verified cornerstone field needs 无 or 有 with names and combined subscription percentage')
+        valuation='\n'.join(b['text'] for b in blocks[indices[3]+1:indices[4]])
+        # These checks establish a minimum comparison shape only. The genuinely
+        # independent source review verifies the named listed leader, comparable
+        # metric/period/profit basis, valuation date and the conclusion itself.
+        if not (re.search(r'对比|相比|参照|相较|高于|低于|比较|相对', valuation)
+                and re.search(r'市盈率|市销率|市净率|\bP[ESB]\b|P/E|P/S|P/B|EV/EBITDA', valuation, re.I)
+                and re.search(r'贵|便宜|合理|折让|溢价|低估|高估|不宜.*判断|难以.*判断|无法.*判断', valuation)):
+            errors.append('editorial: valuation needs listed-leader comparison, a comparable metric and a price judgment; reviewer must verify evidence and comparability')
+        summary=blocks[indices[4]+1:]
+        numbered=[i for i,b in enumerate(summary) if re.match(r'^\s*[1-4][.．、]\s*', b['text'])]
+        labels=[int(re.match(r'^\s*([1-4])', summary[i]['text']).group(1)) for i in numbered]
+        if labels not in ([1,2,3], [1,2,3,4]):
+            errors.append('editorial: summary must contain three or four short numbered points in order')
+        ratings=[i for i,b in enumerate(summary) if b['role']=='rating']
+        if len(ratings)!=1 or (numbered and ratings[0] <= numbered[-1]):
+            errors.append('editorial: final composite comment and rating must follow the numbered summary')
+        elif ratings:
+            errors.extend(rating_issues(summary[ratings[0]]['text']))
+            if len(re.findall(r'[^。！？!?]+(?:[。！？!?]+|$)', summary[ratings[0]]['text'].strip())) != 1:
+                errors.append('editorial: final composite comment and rating must be one sentence')
+        if any(b['role']=='rating' for b in blocks[:indices[4]+1]):
+            errors.append('editorial: rating belongs after the numbered summary')
     for key in CORE_FIELDS['offer']:
         if key not in facts or facts[key]['status']=='unresolved':errors.append('editorial: unresolved publication-critical field '+key)
         elif facts[key]['status'] in {'not_disclosed','not_applicable'} and (not facts[key].get('basis','').strip() or not facts[key].get('evidence')):
@@ -112,5 +153,5 @@ def apply_offer_editorial(report,bundle):
     # Preserve every existing fact, source, arithmetic and independent-review error.
     report['blocking'].extend(errors)
     report['pass']=not report['blocking']
-    report['editorial_policy']='offer-v3.2'
+    report['editorial_policy']='offer-v3.3'
     return report

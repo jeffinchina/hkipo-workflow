@@ -47,6 +47,42 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(footer_blocks(article)[:4], blocks)
         self.assertIn("225px", article_html(article))
 
+    def test_footer_before_signature_is_removed_in_all_presentations(self):
+        import copy
+        # Production regression: the writer supplied CTA/risk, then signature.
+        # A tail-only normalizer stopped at that signature and duplicated both.
+        article={"title":"例","blocks":[
+            {"role":"paragraph","text":"正文"},
+            {"role":"opinion","text":CTA},
+            {"role":"disclaimer","text":RISK},
+            {"role":"signature","text":"示例作者"}]}
+        before=copy.deepcopy(article)
+        normalized=footer_blocks(article)
+        self.assertEqual([b['text'] for b in normalized], ['正文','示例作者',CTA,RISK])
+        self.assertEqual(footer_blocks({**article,'blocks':normalized}),normalized)
+        rendered_text=article_text(article)
+        styled_html=article_html(article)
+        rendered_html=re.sub(r'<[^>]*>', '', styled_html)
+        self.assertEqual(styled_html.count('data-branding="article-cta"'),1)
+        self.assertIn('<span style="color:#FFA900;font-weight:700;">点个赞</span>',styled_html)
+        self.assertIn('<span style="color:#FFA900;font-weight:700;">点个关注</span>',styled_html)
+        self.assertRegex(styled_html,r'<p style="[^"]*color:#2B77BF;[^"]*">'+re.escape(RISK))
+        for rendered in (rendered_text,rendered_html):
+            self.assertEqual(rendered.count(CTA),1)
+            self.assertEqual(rendered.count(RISK),1)
+            self.assertEqual(rendered.count('示例作者'),1)
+            self.assertLess(rendered.index('示例作者'),rendered.index(CTA))
+        with tempfile.TemporaryDirectory() as tmp:
+            destination=Path(tmp,'article.docx')
+            write_docx(article,destination)
+            with zipfile.ZipFile(destination) as archive:
+                document=ET.fromstring(archive.read('word/document.xml'))
+            word=''.join(document.itertext())
+            self.assertEqual(word.count(CTA),1)
+            self.assertEqual(word.count(RISK),1)
+            self.assertEqual(word.count('示例作者'),1)
+        self.assertEqual(article,before)
+
     def test_offer_summary_keeps_plain_numbered_paragraphs_in_html_and_word(self):
         from lxml import html
         from hkipo.render_profile import LEGACY

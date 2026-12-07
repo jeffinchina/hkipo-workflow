@@ -18,7 +18,7 @@ FACT = obj({
     "evidence": arr(REF),
 })
 BLOCK = obj({
-    "role": {"type": "string", "enum": ["hook", "disclaimer", "heading", "paragraph", "opinion", "field", "item", "signature"]},
+    "role": {"type": "string", "enum": ["hook", "disclaimer", "heading", "paragraph", "opinion", "rating", "field", "item", "signature"]},
     "text": S, "fact_ids": arr(S),
 })
 COVERAGE = obj({"document_id": S, "sha256": S, "pages_total": I,

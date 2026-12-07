@@ -23,10 +23,21 @@ def footer_blocks(article):
               if block["role"] not in {"cta", "personal_qr"}]
     known_footer = {CTA, RISK, RISK.split("：", 1)[1], "风险提示",
                     "看到这里，点个赞吧，新朋友点个关注"}
-    # Only normalize exact footer paragraphs at the end. Research limitations
-    # and author prose elsewhere remain visible, even with a disclaimer role.
-    while blocks and blocks[-1]["role"] != 'author' and blocks[-1]["text"].strip() in known_footer:
-        blocks.pop()
+    # A generated footer can precede a trailing signature. Scan through those
+    # signatures while removing exact old footer paragraphs, preserving both
+    # author attribution and non-footer prose/research limitations. Merely
+    # checking blocks[-1] left the old footer in place whenever a signature
+    # followed it, so each render appended a second CTA and risk paragraph.
+    index = len(blocks) - 1
+    while index >= 0:
+        block = blocks[index]
+        if block["role"] in {"signature", "author"}:
+            index -= 1
+            continue
+        if block["text"].strip() not in known_footer:
+            break
+        blocks.pop(index)
+        index -= 1
     return blocks + [{"role": "cta", "text": CTA, "fact_ids": []},
                      {"role": "disclaimer", "text": RISK, "fact_ids": []}]
 

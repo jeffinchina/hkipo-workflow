@@ -15,6 +15,57 @@ from .quota import quota_deferral
 SOURCE_RECHECK_SECONDS=900
 SOURCE_WAIT_REASON='authoritative_source_unresolved'
 
+
+def supplemental_sources(root, stock_code, mapping):
+    """Freeze explicitly supplied PDFs for this stock; never search the network.
+
+    The service can pass writer_options.supplemental_pdf_paths as a mapping
+    {"00123": ["/private/research/leader-annual-report.pdf", ...]}. A stock's
+    peer material is not an issuer-event document and cannot satisfy required
+    announcement/prospectus roles. Content hashes participate in research ID.
+    """
+    if mapping is None:
+        return []
+    if not isinstance(mapping, dict):
+        raise ValueError('supplemental_pdf_paths must map stock codes to local PDF paths')
+    matched=[]
+    target=str(stock_code).zfill(5)
+    for key, paths in mapping.items():
+        if not isinstance(key,str) or not key.isascii() or not key.isdigit() or not 1<=len(key)<=5:
+            raise ValueError('supplemental source keys must be Hong Kong stock codes')
+        if key.zfill(5)!=target:
+            continue
+        if matched:
+            raise ValueError('duplicate normalized stock code in supplemental sources')
+        if not isinstance(paths,(list,tuple)) or not 1<=len(paths)<=20:
+            raise ValueError('supplemental sources need a bounded list of local PDF paths')
+        matched=list(paths)
+    frozen=[]
+    for value in matched:
+        if not isinstance(value,(str,Path)):
+            raise ValueError('supplemental source path must be local')
+        path=Path(value).expanduser().resolve(strict=True)
+        if path.stat().st_size>100*1024*1024:
+            raise ValueError('supplemental source PDF exceeds size limit')
+        data=path.read_bytes()
+        if not data.startswith(b'%PDF-'):
+            raise ValueError('supplemental source must be a PDF')
+        digest=hashlib.sha256(data).hexdigest()
+        directory=Path(root)/'supplemental-pdfs';directory.mkdir(exist_ok=True)
+        destination=directory/(digest+'.pdf')
+        if not destination.exists():
+            temporary=directory/(digest+'.'+uuid.uuid4().hex+'.tmp')
+            try:
+                temporary.write_bytes(data)
+                temporary.replace(destination)
+            finally:
+                temporary.unlink(missing_ok=True)
+        elif hashlib.sha256(destination.read_bytes()).hexdigest()!=digest:
+            raise ValueError('frozen supplemental PDF hash mismatch')
+        if not any(row['sha256']==digest for row in frozen):
+            frozen.append({'path':str(destination),'sha256':digest,'supplied_path':str(path)})
+    return frozen
+
 class Worker:
     def __init__(self,store,downloader,job_root,skill_paths,writer=None,worker_id=None,lease_seconds=1800,max_attempts=3,auto_article_kinds=None):
         self.store=store;self.downloader=downloader;self.root=Path(job_root).resolve();self.root.mkdir(parents=True,exist_ok=True)
@@ -24,7 +75,7 @@ class Worker:
     def _finish(self,claim,status,reason=None,retry=0):
         changed=self.store.finish_claim(claim['token'],status,reason,retry_seconds=retry)
         return {'status':status if changed else 'lease_lost','event_ids':claim['event_ids'],'reason':reason}
-    def run_one(self,author_inputs=None,**writer_options):
+    def run_one(self,author_inputs=None,supplemental_pdf_paths=None,**writer_options):
         # Injected writer recommended for offline validation. Real writer is
         # imported/called only when this explicit method passes every local gate.
         claim=self.store.claim_job_group(self.id,self.lease_seconds,self.max_attempts)
@@ -60,6 +111,8 @@ class Worker:
                 downloads.append((event,download))
                 self.store.record_stage([event['event_id']],'downloaded',download.to_dict())
             identity={'stock_code':seed['stock_code'],'kind':seed['kind'],'episode_id':episode,'sources':sorted((e['event_id'],d.sha256) for e,d in downloads)}
+            supplements=supplemental_sources(self.root,seed['stock_code'],supplemental_pdf_paths) if seed['kind']=='offer' else []
+            if supplements:identity['supplemental_sha256s']=sorted(row['sha256'] for row in supplements)
             research_id=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
             previous=self.store.research_run(research_id)
             if previous and previous['status']=='ready_for_delivery':
@@ -71,6 +124,7 @@ class Worker:
             if lost.is_set() or not self.store.renew_claim(claim['token'],self.lease_seconds):return {'status':'lease_lost','event_ids':claim['event_ids']}
             logical_event_id=hashlib.sha256(json.dumps({'stock_code':seed['stock_code'],'kind':seed['kind'],'episode_id':episode},sort_keys=True).encode()).hexdigest()
             event=dict(seed,event_id=logical_event_id,research_id=research_id,source_event_ids=[e['event_id'] for e,_ in downloads],source_events=[e for e,_ in downloads],source_hashes=[d.to_dict() for _,d in downloads],episode_id=episode)
+            if supplements:event['supplemental_sources']=supplements
             if seed['kind'] not in self.auto_article_kinds:
                 committed=self.store.finish_research_claim(claim['token'],research_id,{'event':event,'source_identity':identity},'material_only','author_reply_route')
                 return {'status':'material_only' if committed else 'lease_lost','event_ids':claim['event_ids'],'research_id':research_id,'reason':'author_reply_route'}
@@ -80,7 +134,8 @@ class Worker:
                 writer=write_article
             directory=self.root/research_id
             self.store.research_run(research_id,{'event':event,'source_identity':identity},'writing')
-            result=writer(event=event,pdf_paths=list(dict.fromkeys(d.path for _,d in downloads)),job_dir=directory,skill_path=skill,author_inputs=author_inputs or {},**writer_options)
+            pdf_paths=list(dict.fromkeys([d.path for _,d in downloads]+[row['path'] for row in supplements]))
+            result=writer(event=event,pdf_paths=pdf_paths,job_dir=directory,skill_path=skill,author_inputs=author_inputs or {},**writer_options)
             if lost.is_set() or not self.store.renew_claim(claim['token'],self.lease_seconds):return {'status':'lease_lost','event_ids':claim['event_ids']}
             defer=result.get('quota_defer') if result.get('status')=='deferred' else None
             verified=quota_deferral(defer.get('observation')) if isinstance(defer,dict) else None

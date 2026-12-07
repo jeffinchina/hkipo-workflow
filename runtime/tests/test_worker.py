@@ -32,6 +32,32 @@ class WorkerTests(unittest.TestCase):
     def test_unconfirmed_and_etf_never_trigger_writer(self):
         e=event(1);self.store.ingest([e]);self.assertEqual(self.worker.run_one()['status'],'needs_classification')
         self.confirm(e,'prospectus',issuer='etf');self.assertEqual(self.worker.run_one()['status'],'needs_classification');self.writer.assert_not_called()
+
+    def test_peer_pdfs_are_stock_scoped_frozen_and_part_of_research_identity(self):
+        a,p=event(1),event(2);self.store.ingest([a,p]);self.confirm(a,'announcement');self.confirm(p,'prospectus')
+        peer=self.root/'leader.pdf';peer.write_bytes(pdf_bytes('leader annual report'))
+        mapping={'00123':[str(peer)],'00456':['/must/not/be/read.pdf']}
+        first=self.worker.run_one(supplemental_pdf_paths=mapping)
+        self.assertEqual(first['status'],'ready_for_delivery')
+        call=self.writer.call_args.kwargs
+        self.assertEqual(len(call['pdf_paths']),3)
+        frozen=call['event']['supplemental_sources'][0]
+        self.assertNotEqual(frozen['path'],str(peer))
+        self.assertEqual(Path(frozen['path']).read_bytes(),peer.read_bytes())
+        # Updating the peer report creates a fresh research identity while
+        # preserving the same logical IPO event and the old frozen evidence.
+        original=Path(frozen['path']).read_bytes()
+        peer.write_bytes(pdf_bytes('leader revised annual report'))
+        self.store.set_job_status(a.event_id,'pending');self.store.set_job_status(p.event_id,'pending')
+        second=self.worker.run_one(supplemental_pdf_paths=mapping)
+        self.assertNotEqual(first['research_id'],second['research_id'])
+        self.assertEqual(first['logical_event_id'],second['logical_event_id'])
+        self.assertEqual(Path(frozen['path']).read_bytes(),original)
+
+    def test_peer_pdfs_do_not_satisfy_missing_issuer_roles(self):
+        a=event(1);self.store.ingest([a]);self.confirm(a,'announcement')
+        result=self.worker.run_one(supplemental_pdf_paths={'00123':['/must/not/be/read.pdf']})
+        self.assertEqual(result['status'],'waiting_sources');self.writer.assert_not_called()
     def test_single_allotment_and_exception_independently_supported(self):
         for n,kind in [(1,'allotment'),(2,'exception')]:
             e=event(n,kind=kind);self.store.ingest([e]);self.confirm(e,kind,episode=kind)
