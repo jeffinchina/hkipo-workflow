@@ -200,7 +200,7 @@ class MobileWorkflow:
         return manifest
 
     def process(self,raw_hash,directory,*,thumb_media_id=None,layout_approval=None,
-                cover_path=None,cover_authorized=False,cover_sha256=None):
+                cover_path=None,cover_authorized=False,cover_sha256=None,cover_info=None):
         pending=next((r for r in self.replies.pending() if r['raw_hash']==raw_hash),None)
         if not pending:return {'status':'not_pending'}
         manifest=self.preview(pending,directory)
@@ -228,6 +228,8 @@ class MobileWorkflow:
         if len(pending['title'])>32 or len(preview)>=20000:return {'status':'content_limits_exceeded'}
         cfg=self.config.get('wechat',{})
         if not all(cfg.get(k) for k in ('appid','appsecret')):raise DeliveryError('wechat_configuration_incomplete')
+        from .render_profile import draft_metadata
+        metadata=draft_metadata(cover_info=cover_info,thumb_media_id=thumb_media_id)
         with self.replies.connect() as c:
             if c.execute("SELECT 1 FROM reply_messages WHERE event_id=? AND status='unknown'",(pending['event_id'],)).fetchone():
                 return {'status':'needs_reconciliation_or_superseded'}
@@ -249,8 +251,7 @@ class MobileWorkflow:
                 body=body.replace('hkipo-image:'+str(i),url)
             if len(body)>=20000 or len(body.encode())>=1_000_000:
                 raise DeliveryError('wechat_content_limits_exceeded')
-            from .render_profile import draft_metadata
-            article={'article_type':'news','title':row['title'],'content':body,'thumb_media_id':cover_id,**draft_metadata()}
+            article={'article_type':'news','title':row['title'],'content':body,'thumb_media_id':cover_id,**metadata}
             if row['draft_id']:
                 response=self.wechat.call('/cgi-bin/draft/update',{'access_token':token},{'media_id':row['draft_id'],'index':0,'articles':article})
                 if response.get('errcode') not in (0,'0'):raise DeliveryError('draft_update_receipt_missing')
@@ -260,6 +261,8 @@ class MobileWorkflow:
                 draft_id=response.get('media_id');operation='add'
                 if not isinstance(draft_id,str) or not draft_id:raise DeliveryError('draft_add_receipt_missing')
             receipt={'draft_id':draft_id,'operation':operation,'version':row['version'],'raw_hash':raw_hash,'html_sha256':hashlib.sha256(body.encode()).hexdigest(),'ui_verified':False}
+            if 'cover_info' in metadata:
+                receipt['draft_payload_sha256']=fingerprint(article)
             with self.replies.connect() as c:
                 c.execute('INSERT INTO mobile_draft_receipts VALUES(?,?,?)',(raw_hash,draft_id,json.dumps(receipt)))
             if not self.replies.complete(raw_hash,draft_id):raise DeliveryError('draft_completion_fence_failed')

@@ -1,5 +1,7 @@
 """Offer-only editorial checks; never substitutes for source/fact review."""
 import re
+from calendar import monthrange
+from datetime import date, timedelta
 from .contracts import CORE_FIELDS
 
 SECTIONS=['一、基本情况','二、财务情况','三、发行情况','四、估值分析','五、最后总结']
@@ -30,6 +32,8 @@ READER_POLICY = '''
 五节之前只放一个hook：一句短引言，目标15—30字，去空白后最多45字，只点一个最值得关注、有话题或争议的点，可轻微调侃；不堆逗号硬塞多点，不复述基本情况。
 基本情况默认一个自然段，身份之后直接用普通话解释业务和用途，不先堆术语再另起一段重复解释。
 财务按营收/未调整利润列年度短行，再接一个最新一期和全年盈亏预期的短段；其他指标只选最影响判断的一项，必要时再补一句。
+历史年度短行只写「2023年：…」这样的年份标签，不写「财年」或跨年简称；具体年份由引用事实的真实完整期间确定，不固定某组三年。自然年直接用该年，非自然年度按实际起始年标记，并在财务开头简短说明起止月日和「年份按起始年标记」，例如「按4月1日至次年3月31日统计，年份按起始年标记」。不能把所有年份机械减一，也不能把跨年数据冒称自然年；facts.period、原始年键和数值保持真实原文口径。
+当前及最新一期数据放在历史年度行后的同一个短段，写清实际起止月份；只有原文真实披露全年展望时才写，并保留其实际年度窗口，跨至次年的展望不能写成当年自然年预期。没有披露就省略，不虚构全年数值或趋势。
 同币种在财务开头说明一次，年度各行不重复币种。默认不另列经调整利润，不主动加入实际与调整后指标的通用讨论；只有本篇实际使用该指标作估值或盈利质量比较时，才写必要数值和一句口径区别。
 利润原因、现金流、赎回负债重分类等均完整核验，但不逐项复述；只有省略会实质误导本篇盈利判断才写一句主因。相同判断不跨财务、估值和总结重复解释。
 陌生业务缩写首次用普通话说明实际产品或用途，能不用就不用。
@@ -78,6 +82,95 @@ def public_presentation_issues(blocks):
             errors.append(f'editorial: body block {index} contains internal audit wording')
     return errors
 
+
+_PERIOD_DATE = r'(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?'
+_ANNUAL_LINE = re.compile(r'^\s*(\d{4})(?:[/／]\d{2,4})?\s*(财年|財年|年度|年)?(?:\s*[（(][^）)]{0,60}[）)])?\s*[：:]')
+
+
+def _annual_start(end):
+    # Preserve a month-end boundary across leap years: a February-ending year
+    # begins on March 1 even when the preceding February has an extra day.
+    previous_last = monthrange(end.year - 1, end.month)[1]
+    previous_day = previous_last if end.day == monthrange(end.year, end.month)[1] else min(end.day, previous_last)
+    previous = date(end.year - 1, end.month, previous_day)
+    return previous + timedelta(days=1)
+
+
+def _complete_annual_period(period):
+    """Read explicit full-year periods, never infer a year from a fact's key."""
+    text = re.sub(r'\s+', '', period)
+    ended = re.fullmatch(r'(?:截至|截止)' + _PERIOD_DATE + r'止(?:年度|全年)', text)
+    span = re.fullmatch(_PERIOD_DATE + r'(?:至|到|—|–|-|~|～)' + _PERIOD_DATE + r'(?:止)?(?:年度|全年)?', text)
+    try:
+        if ended:
+            end = date(*map(int, ended.groups()))
+            return _annual_start(end), end
+        if span:
+            start = date(*map(int, span.groups()[:3]))
+            end = date(*map(int, span.groups()[3:]))
+            if start == _annual_start(end):
+                return start, end
+    except ValueError:
+        pass
+    return None
+
+
+def financial_year_issues(blocks, bundle):
+    """Check annual display rows only; recent prose and valuation stay separate.
+
+    These date/label checks do not establish semantic source accuracy. The
+    independent reviewer still verifies actual periods and every forecast.
+    """
+    facts = {f.get('id'): f for f in bundle['facts'] if f.get('id')}
+    calculations = {c['id']: c for c in bundle.get('calculations', [])}
+
+    def periods(ids, seen=frozenset()):
+        if len(seen) >= 32:
+            return set()
+        found = set()
+        for fid in ids:
+            if fid in seen:
+                continue
+            if fid in facts and facts[fid].get('status') == 'supported':
+                period = _complete_annual_period(facts[fid].get('period', ''))
+                if period:
+                    found.add(period)
+            elif fid in calculations:
+                found.update(periods(calculations[fid]['input_fact_ids'], seen | {fid}))
+        return found
+
+    errors = []
+    noncalendar = set()
+    first_row = None
+    for index, block in enumerate(blocks):
+        row = _ANNUAL_LINE.match(block['text'])
+        if not row:
+            continue
+        if first_row is None:
+            first_row = index
+        if not re.match(r'^\s*\d{4}\s*年\s*[：:]', block['text']):
+            errors.append('editorial: historical financial rows must use a single starting-year label such as YYYY年, without 财年')
+        actual = periods(block.get('fact_ids', []))
+        if not actual:
+            errors.append('editorial: each historical financial row must reference an explicit complete annual period; recent or unresolved periods belong in the following paragraph')
+            continue
+        matched = [(start, end) for start, end in actual if int(row.group(1)) == start.year]
+        if not matched:
+            errors.append('editorial: historical financial year label must match the referenced annual period start year, not its end year or a guessed calendar year')
+        # Comparative inputs may also be cited. Their meaning is checked by B;
+        # do not mistake the prior-year denominator for the displayed row year.
+        for start, end in matched:
+            if (start.month, start.day, end.month, end.day) != (1, 1, 12, 31):
+                noncalendar.add((start.month, start.day, end.month, end.day,
+                                 end.day == monthrange(end.year, end.month)[1]))
+    prefix = re.sub(r'\s+', '', '\n'.join(b['text'] for b in blocks[:first_row])) if first_row is not None else ''
+    for start_month, start_day, end_month, end_day, month_end in noncalendar:
+        start_text = rf'0?{start_month}月0?{start_day}日'
+        end_text = rf'0?{end_month}月(?:0?{end_day}日|末|底)' if month_end else rf'0?{end_month}月0?{end_day}日'
+        if '起始年' not in prefix or not re.search(start_text + r'.{0,60}' + end_text, prefix):
+            errors.append('editorial: noncalendar annual rows need an opening explanation of the actual month/day window and starting-year labels')
+    return errors
+
 def apply_offer_editorial(report,bundle):
     if bundle.get('kind')!='offer':return report
     blocks=bundle['article']['blocks'];errors=public_presentation_issues(blocks)
@@ -96,6 +189,7 @@ def apply_offer_editorial(report,bundle):
         basic=[b for b in blocks[indices[0]+1:indices[1]] if b['text'].strip()]
         errors.extend(basic_information_issues(basic, facts))
         financial=blocks[indices[1]+1:indices[2]]
+        errors.extend(financial_year_issues(financial, bundle))
         if not any(b['role']=='heading' and re.fullmatch(r'营收(?:[（(][^（）()]+[）)])?',b['text'].strip()) for b in financial):errors.append('editorial: separate revenue subheading required')
         # Profit yearly groups are a default, not a compulsory shape for every issuer.
         # The independent reviewer must still verify material profit/loss disclosure.

@@ -11,7 +11,7 @@
 - `config/publisher.json`：Word 验收、邮件与公众号私有草稿队列。
 - `config/mobile.json`：IMAP 手机回复、正式通知、写作提醒和草稿更新。
 - `private/config.json`：邮件服务器、邮箱应用密码及公众号 appid/appsecret。填写自己的账号；密钥不写入命令、提示词或 README。
-- `private/draft-profile.json`：作者、封面永久素材 ID、配色、字号和留言开关。样例作者为空、封面为空、留言开启；真实素材须自行提供。
+- `private/draft-profile.json`：作者、封面永久素材 ID、配色、字号和留言开关。样例作者为空、封面为空、留言开启；真实素材须自行提供。可选 `cover_info.crop_percent_list` 传入官方图文封面裁切坐标；默认 `null`，坐标绑定同配置中的默认素材 ID。参见[交付契约](../runtime/hkipo/delivery-contracts.md#封面裁切元数据)的格式、校验与兼容边界。
 
 所有进程启动前设置以下本机环境变量。可放入被忽略的 `.env` 后在自己的 shell 中加载；程序不会自动读取 `.env`。
 

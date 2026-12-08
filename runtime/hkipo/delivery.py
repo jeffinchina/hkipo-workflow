@@ -320,12 +320,13 @@ class Deliverer:
         return None
 
     def draft(self,release,thumb_media_id=None,cover_path=None,cover_authorized=False,update_existing=False,
-              author=None,need_open_comment=None,only_fans_can_comment=None):
+              author=None,need_open_comment=None,only_fans_can_comment=None,cover_info=None):
         frozen=verify_release(release)
         cfg=self.config.get('wechat',{})
         if not all(cfg.get(k) for k in ('appid','appsecret')):raise DeliveryError('wechat_configuration_incomplete')
-        metadata=draft_metadata(author,need_open_comment,only_fans_can_comment)
         if thumb_media_id is None and cover_path is None:thumb_media_id=defaults().get('thumb_media_id')
+        metadata=draft_metadata(author,need_open_comment,only_fans_can_comment,cover_info,
+                                thumb_media_id=thumb_media_id)
         cover=None
         if thumb_media_id is None:
             if cover_path is None or cover_authorized is not True:return {'status':'needs_cover'}

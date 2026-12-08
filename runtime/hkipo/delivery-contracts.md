@@ -23,3 +23,26 @@ key=event/channel/recipient-or-account/payload的SHA256；payload包括标题、
 WeChatClient允许以上5种API路径，显式拒绝其他接口（含发布）；禁重定向和写入重试。transport可注入requester(method,url,body,headers)->dict。异常不会回显带access_token的URL。12项纯fake测试通过，未读取真实私有配置，未发邮件/请求账号API/创建草稿。
 
 草稿版本回退A→B→A按当前最新confirmed payload判断；显式更新仍draft/update同media_id，不会被历史A投递key误当成已是当前内容。
+
+## 封面裁切元数据
+
+2026-12-08只读核验当前微信官方[新增草稿](https://developers.weixin.qq.com/doc/service/api/draftbox/draftmanage/api_draft_add.html)及[更新草稿](https://developers.weixin.qq.com/doc/service/api/draftbox/draftmanage/api_draft_update.html)文档：`news` 图文支持 `cover_info.crop_percent_list`，比例为 `2.35_1` 与 `1_1`。左上角为 `(0,0)`、右下角为 `(1,1)`，每项使用字符串 `ratio/x1/y1/x2/y2`。当前文档没有旧式 `pic_crop_235_1/pic_crop_1_1` 顶层参数；实现采用当前正式结构。裁切只随草稿传递坐标，不改写、缩放或裁剪原图文件。
+
+私有草稿样式配置可选 `cover_info`；缺省或 `null` 时完全省略API裁切字段，原有payload指纹不变。以下示例对应一张假设的2000×1000原图，真实坐标必须按实际上传原图尺寸和构图重新确定：
+
+```json
+{
+  "cover_info": {
+    "crop_percent_list": [
+      {"ratio":"2.35_1","x1":"0","y1":"0.074468","x2":"1","y2":"0.925532"},
+      {"ratio":"1_1","x1":"0.25","y1":"0","x2":"0.75","y2":"1"}
+    ]
+  }
+}
+```
+
+程序校验已知字段、最多两个不同的图文比例、0至1范围、最多六位小数及矩形正宽高，统一坐标及比例顺序后生成指纹；未知比例、重复项、倒置或越界坐标在请求token前拒绝。归一化矩形的像素宽高比取决于原图尺寸，只有永久素材ID时本地无法验证该尺寸，须在选框时核对，最终由微信接口检查。
+
+默认裁切绑定样式配置中的 `thumb_media_id`。publisher和手机入口都使用同一 `draft_metadata` 校验器，并传入本次选用的素材ID；备选封面与新上传文件不会继承另一张默认封面的坐标。`Deliverer.draft(...,cover_info=...)` 与手机 `process(...,cover_info=...)` 可显式指定本次坐标；显式空对象可省略默认坐标。手机若使用本地默认封面上传，须显式给出对应裁切或改用与样式一致的永久素材ID。
+
+有裁切时，草稿新增/更新的API请求和publisher的payload指纹包含完整 `cover_info`；手机裁切草稿回执额外保存实际请求payload摘要。历史release格式及渲染样式不变，未配置裁切的旧去重键不变，已完成的手机回复不会因默认裁切变化而重新创建或更新。更改默认只影响后续有授权的投递调用，不自动重放旧稿。API接受坐标不等于客户端显示已验收，仍保留 `ui_verified=false`。

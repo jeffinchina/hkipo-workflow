@@ -4,6 +4,44 @@ import os
 import re
 from pathlib import Path
 
+_UNSPECIFIED_COVER = object()
+NEWS_CROP_RATIOS = ('2.35_1', '1_1')
+
+
+def validate_cover_info(value):
+    """Canonical WeChat news crop metadata; no image bytes are changed.
+
+    Coordinates refer to the original uploaded cover, not a previous crop.
+    Source dimensions must be checked when selecting the rectangle: a media ID
+    does not expose dimensions here, so the API remains the aspect-ratio check.
+    """
+    if value is None or value == {}:
+        return None
+    if not isinstance(value, dict) or set(value) != {'crop_percent_list'}:
+        raise ValueError('Invalid cover crop metadata')
+    rows = value['crop_percent_list']
+    if not isinstance(rows, list) or not 1 <= len(rows) <= len(NEWS_CROP_RATIOS):
+        raise ValueError('Invalid cover crop list')
+    from decimal import Decimal
+    result = {}
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {'ratio', 'x1', 'y1', 'x2', 'y2'}:
+            raise ValueError('Invalid cover crop rectangle')
+        ratio = row['ratio']
+        if not isinstance(ratio, str) or ratio not in NEWS_CROP_RATIOS or ratio in result:
+            raise ValueError('Invalid or duplicate news cover crop ratio')
+        rectangle = {'ratio': ratio}
+        for key in ('x1', 'y1', 'x2', 'y2'):
+            coordinate = row[key]
+            if not isinstance(coordinate, str) or not re.fullmatch(r'(?:0(?:\.\d{1,6})?|1(?:\.0{1,6})?)', coordinate):
+                raise ValueError('Cover crop coordinates need 0..1 with at most six decimals')
+            rectangle[key] = format(Decimal(coordinate).normalize(), 'f')
+        if (Decimal(rectangle['x1']) >= Decimal(rectangle['x2']) or
+                Decimal(rectangle['y1']) >= Decimal(rectangle['y2'])):
+            raise ValueError('Cover crop rectangle must have positive width and height')
+        result[ratio] = rectangle
+    return {'crop_percent_list': [result[ratio] for ratio in NEWS_CROP_RATIOS if ratio in result]}
+
 PROFILE_PATH = Path(os.environ.get('HKIPO_PROFILE_PATH', str(Path(__file__).resolve().parents[2]/'private/draft-profile.json'))).expanduser()
 LEGACY = {
     'title_color':'000000', 'heading_color':'2B77BF', 'body_color':'191919',
@@ -68,10 +106,13 @@ def defaults():
     cover=value.get('thumb_media_id')
     if cover is not None and (not isinstance(cover,str) or not cover.strip()):
         raise ValueError('Invalid default cover')
+    if 'cover_info' in value:
+        value['cover_info'] = validate_cover_info(value['cover_info'])
     return value
 
 
-def draft_metadata(author=None, need_open_comment=None, only_fans_can_comment=None):
+def draft_metadata(author=None, need_open_comment=None, only_fans_can_comment=None,
+                   cover_info=None, *, thumb_media_id=_UNSPECIFIED_COVER):
     value=defaults()
     result={'author':value['author'] if author is None else author,
         'need_open_comment':value['need_open_comment'] if need_open_comment is None else int(need_open_comment),
@@ -80,4 +121,13 @@ def draft_metadata(author=None, need_open_comment=None, only_fans_can_comment=No
             or any(c in result['author'] for c in '\r\n')
             or any(type(result[k]) is not int or result[k] not in (0,1) for k in ('need_open_comment','only_fans_can_comment'))):
         raise ValueError('Invalid draft metadata')
+    crop = value.get('cover_info') if cover_info is None else cover_info
+    # A saved rectangle belongs to its original default cover. Alternate cover
+    # media and uploaded paths need their own explicit crop, never this one.
+    if (cover_info is None and thumb_media_id is not _UNSPECIFIED_COVER
+            and thumb_media_id != value.get('thumb_media_id')):
+        crop = None
+    crop = validate_cover_info(crop)
+    if crop is not None:
+        result['cover_info'] = crop
     return result
