@@ -367,10 +367,14 @@ def validate_bundle(bundle, documents, review=None, *, visual_reviews=None, trus
             else:
                 blocking.append(f'block {i}: unsupported/unknown or unqualified gap fact reference {fid}')
         text = re.sub(r'^\s*\d+\s*[、.．)）]\s*', '', block['text'])
-        if block['role'] in {'paragraph', 'field', 'hook', 'item'} and not block['fact_ids']:
-            blocking.append(f'block {i}: factual role requires fact references; pure opinion must use opinion role')
-        if block['role'] == 'opinion' and re.search(r'\d', text) and not block['fact_ids']:
-            blocking.append(f'block {i}: numeric opinion without fact references')
+        if block['role'] in {'paragraph', 'field', 'item'} and not block['fact_ids']:
+            blocking.append(f'block {i}: factual role requires fact references; pure opinion must use opinion or hook role')
+        # Hooks may be pure editorial judgment. Unreferenced factual claims
+        # still require the mandatory semantic review below; numbers need refs
+        # mechanically, including a leading year that resembles a list number.
+        claim_text = block['text'] if block['role'] == 'hook' else text
+        if block['role'] in {'opinion', 'hook'} and re.search(r'\d', claim_text) and not block['fact_ids']:
+            blocking.append(f"block {i}: numeric {block['role']} without fact references")
         if block['role'] == 'rating':
             from .offer_editorial import rating_issues
             if bundle['kind'] != 'offer':

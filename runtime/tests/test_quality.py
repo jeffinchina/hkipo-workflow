@@ -352,13 +352,62 @@ class QualityTests(unittest.TestCase):
     def test_nonnumeric_claim_requires_references_for_factual_roles(self):
         block = self.bundle['article']['blocks'][0]
         block.update(text='The company has no cornerstone investor', fact_ids=[])
-        for role in ['paragraph', 'field', 'hook', 'item']:
+        for role in ['paragraph', 'field', 'item']:
             block['role'] = role
             self.assertFalse(self.report()['pass'])
         block.update(role='opinion', text='I prefer a cautious approach')
         self.assertTrue(self.report()['pass'])
         block['text'] = 'I expect 50 percent upside'
         self.assertFalse(self.report()['pass'])
+
+    def test_subjective_hook_without_fact_ids_passes_with_independent_review(self):
+        self.bundle['article']['blocks'].insert(0, {
+            'role': 'hook', 'text': '招牌能加分，定价仍要仔细掂量才安心。', 'fact_ids': []})
+        # Run the actual PDF/hash/schema/reference/review gates, rather than a
+        # role helper. The synthetic independent review remains mandatory.
+        for mode in ('legacy_strict', 'text_first'):
+            with self.subTest(source_mode=mode):
+                report = validate_bundle(self.bundle, self.docs, self.review, source_mode=mode)
+                self.assertTrue(report['pass'], report['blocking'])
+
+    def test_numeric_hook_requires_valid_fact_references_even_for_leading_year(self):
+        hook = {'role': 'hook', 'text': '', 'fact_ids': []}
+        self.bundle['article']['blocks'].insert(0, hook)
+        for text in ('售价10.00港元，认购温度还要再看。', '2026. 定价仍要仔细掂量才安心。'):
+            with self.subTest(text=text):
+                hook['text'] = text
+                report = self.report()
+                self.assertFalse(report['pass'])
+                self.assertIn('block 0: numeric hook without fact references', report['blocking'])
+        hook.update(text='售价10.00港元，认购温度还要再看。', fact_ids=['offer_price'])
+        self.assertTrue(self.report()['pass'], self.report()['blocking'])
+        hook['fact_ids'] = ['made_up']
+        self.assertFalse(self.report()['pass'])
+
+    def test_subjective_hook_cannot_bypass_independent_or_unreferenced_claim_review(self):
+        self.bundle['article']['blocks'].insert(0, {
+            'role': 'hook', 'text': '招牌能加分，定价仍要仔细掂量才安心。', 'fact_ids': []})
+        report = self.report(False)
+        self.assertFalse(report['pass'])
+        self.assertIn('independent semantic review missing; delivery forbidden', report['blocking'])
+        self.review['unreferenced_claims_checked'] = False
+        report = self.report()
+        self.assertFalse(report['pass'])
+        self.assertIn('review: unreferenced claims not explicitly checked', report['blocking'])
+        self.review['unreferenced_claims_checked'] = True
+        self.review['decision'] = 'needs_revision'
+        self.assertFalse(self.report()['pass'])
+
+    def test_semantic_reviewer_can_block_nonnumeric_factual_claim_in_hook(self):
+        self.bundle['article']['blocks'].insert(0, {
+            'role': 'hook', 'text': '公司没有基石投资者，认购温度还要再看。', 'fact_ids': []})
+        self.review['decision'] = 'needs_revision'
+        self.review['issues'] = [{'severity': 'blocking', 'fact_id': '', 'block_index': 0,
+                                 'problem': 'Unreferenced factual cornerstone claim needs source support',
+                                 'source_refs': []}]
+        report = self.report()
+        self.assertFalse(report['pass'])
+        self.assertIn('review: Unreferenced factual cornerstone claim needs source support', report['blocking'])
 
     def test_review_explicit_title_and_unreferenced_claim_check_required(self):
         for field in ['title_checked', 'unreferenced_claims_checked']:
