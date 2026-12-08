@@ -1,4 +1,4 @@
-"""Text-only subscription alerts based on confirmed HKEX offering documents."""
+"""Independent discovery notices and timetable-based offer reminders."""
 from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.policy import SMTP
@@ -14,9 +14,10 @@ from .offer_article_status import current_article
 
 HONG_KONG = ZoneInfo('Asia/Hong_Kong')
 REMINDER_SLOTS = ('07:15', '08:45')
-_ROW_DATE = r'(?:[（(]\d+[）)])?[\s.．…:：]{0,250}(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日'
-_OPENING_DATE = re.compile(r'^香港公[開开][發发]售[：:]?(?:開始|开始)' + _ROW_DATE, re.MULTILINE)
-_CLOSING_DATE = re.compile(r'^截止[辦办]理(?:香港公[開开][發发]售|[認认][購购])?申[請请]登[記记]' + _ROW_DATE, re.MULTILINE)
+_ROW_DATE = r'(?:\s{0,20}[（(]\d+[）)])?[\s.．…:：]{0,250}(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日'
+_PUBLIC_OFFER = r'香港公[開开][發发]售(?:及[優优]先[發发]售)?'
+_OPENING_DATE = re.compile(r'^' + _PUBLIC_OFFER + r'[：:]?(?:開始|开始)' + _ROW_DATE, re.MULTILINE)
+_CLOSING_DATE = re.compile(r'^截止[辦办]理(?:' + _PUBLIC_OFFER + r'|[認认][購购])?申[請请]登[記记]' + _ROW_DATE, re.MULTILINE)
 
 
 def opening_dates(text, pattern=_OPENING_DATE):
@@ -27,15 +28,14 @@ def opening_dates(text, pattern=_OPENING_DATE):
     return {date(int(y), int(m), int(d)) for y, m, d in pattern.findall(text)}
 
 
-def official_timetable(decision):
-    import fitz
-
-    dates = set()
-    closing_dates = set()
-    sources = set()
+def _official_documents(decision):
+    # A confirmed document's identity and link remain usable even when its
+    # timetable uses a layout this parser cannot yet understand.
     for entry in decision['audit']:
         cover = entry.get('cover', {})
         if cover.get('pass') is not True or entry.get('role_conflict'):
+            continue
+        if cover.get('document_role') not in {'announcement', 'prospectus'}:
             continue
         links = {canonical_url(e['url']) for e in entry['official_evidence']
                  if e['role'] == cover['document_role'] and e['stock_code'] == decision['stock_code']}
@@ -44,6 +44,16 @@ def official_timetable(decision):
         pdf = Path(cover['path']).read_bytes()
         if sha(pdf) != cover['sha256']:
             raise ValueError('classified_document_changed')
+        yield pdf, links
+
+
+def official_timetable(decision):
+    import fitz
+
+    dates = set()
+    closing_dates = set()
+    sources = set()
+    for pdf, links in _official_documents(decision):
         with fitz.open(stream=pdf, filetype='pdf') as doc:
             texts = [doc[page].get_text() for page in range(min(16, len(doc)))]
         found = {day for page in texts for day in opening_dates(page)}
@@ -88,6 +98,7 @@ class OfferNotices:
     def _discover(self, today):
         attention = set()
         blocked = set()
+        unverified = set()
         visited = set()
         paths = sorted(self.classifications.glob('*.json'), key=lambda p: p.stat().st_mtime_ns, reverse=True)
         for path in paths:
@@ -105,12 +116,22 @@ class OfferNotices:
                 visited.add(episode)
                 with self.store.connect() as db:
                     known = db.execute('SELECT payload,status FROM offer_notices WHERE episode_id=?', (episode,)).fetchone()
-                if known and json.loads(known['payload']).get('classification') == path.name:
+                known_payload = json.loads(known['payload']) if known else {}
+                if (known_payload.get('classification') == path.name and known_payload.get('opening_date')):
                     continue
-                opening, closing, links = official_timetable(decision)
-                payload = {'opening_date': opening.isoformat(), 'code': decision['stock_code'],
-                           'closing_date': closing.isoformat() if closing else None,
+                links = sorted({link for _, document_links in _official_documents(decision) for link in document_links})
+                if not links:
+                    raise ValueError('confirmed_official_offer_documents_missing')
+                payload = {'opening_date': None, 'closing_date': None, 'code': decision['stock_code'],
                            'issuer': decision['issuer'], 'sources': links, 'classification': path.name}
+                try:
+                    opening, closing, timetable_links = official_timetable(decision)
+                    payload.update(opening_date=opening.isoformat(),
+                                   closing_date=closing.isoformat() if closing else None,
+                                   sources=timetable_links)
+                except (OSError, ValueError, KeyError, RuntimeError, TypeError):
+                    attention.add('offer_timetable_not_verified')
+                    blocked.add(episode)
                 with self.store.connect() as db:
                     if known and known['status'] in {'confirmed', 'needs_reconciliation'}:
                         # A newer formal timetable may change the scheduled
@@ -123,11 +144,13 @@ class OfferNotices:
                         WHERE offer_notices.status IN ('pending','expired')''',
                         (episode, json.dumps(payload, ensure_ascii=False), 'pending', 0))
             except (OSError, ValueError, KeyError, RuntimeError, TypeError):
-                attention.add('offer_timetable_not_verified')
-                if episode:blocked.add(episode)
-        return sorted(attention), blocked
+                attention.add('offer_discovery_not_verified')
+                if episode:
+                    blocked.add(episode)
+                    unverified.add(episode)
+        return sorted(attention), blocked, unverified
 
-    def _send(self, episode, payload, *, late, slot=None):
+    def _send(self, episode, payload, *, late, slot=None, on_opening_day=True):
         key = fingerprint(['offer-opening-notice-v1', episode] if slot is None else
                           ['offer-opening-reminder-v1', episode, payload['opening_date'], slot])
         prior = self.store.delivery(key)
@@ -143,19 +166,26 @@ class OfferNotices:
             mid = f'<hkipo-offer-{key}@local.invalid>'
             msg['From'] = cfg['user']
             msg['To'] = recipient_header(recipients)
+            unknown_timetable = not payload.get('opening_date')
             msg['Subject'] = (f'【港股招股提醒·{slot}】{identity}' if slot else
+                              f'【港股新股发现提醒】{identity}' if unknown_timetable else
                               f'【港股招股提醒{"补发" if late else ""}】{identity}')
             msg['Message-ID'] = mid
             sources = '\n'.join(payload['sources'])
-            day = payload['opening_date'] if late else f"今天（{payload['opening_date']}，香港时间）"
             if slot:
                 status, text = current_article(self.store, episode, self.research_root)
                 progress = '当前文章写作情况：' + status
                 if text is not None:
                     progress += '\n\n文章全文\n\n' + text
             else:
-                progress = '新股分析流程已进入处理队列。文章经独立审核后将另行发送。'
-            msg.set_content(f"{identity} 的公开招股开始日期为{day}。\n\n{progress}\n\n港交所正式文件\n{sources}\n")
+                progress = ('文章经独立审核后将另行发送。' if unknown_timetable else
+                            '新股分析流程已进入处理队列。文章经独立审核后将另行发送。')
+            if unknown_timetable:
+                facts = f'{identity}：发现港交所正式招股文件，招股日期待核验。'
+            else:
+                day = payload['opening_date'] if late or not on_opening_day else f"今天（{payload['opening_date']}，香港时间）"
+                facts = f'{identity} 的公开招股开始日期为{day}。'
+            msg.set_content(f"{facts}\n\n{progress}\n\n港交所正式文件\n{sources}\n")
         except (OSError, ValueError, RuntimeError, TypeError):
             return 'retryable'
         if not self.store.begin_delivery(key, episode, 'offer_opening_reminder_email' if slot else 'offer_opening_email'):
@@ -181,6 +211,8 @@ class OfferNotices:
             rows = db.execute('SELECT episode_id,payload FROM offer_notices').fetchall()
             for row in rows:
                 payload = json.loads(row['payload'])
+                if not payload.get('opening_date'):
+                    continue
                 opening = date.fromisoformat(payload['opening_date'])
                 for index, slot in enumerate(REMINDER_SLOTS):
                     hour, minute = map(int, slot.split(':'))
@@ -292,7 +324,7 @@ class OfferNotices:
     def cycle(self, now=None):
         now = now or datetime.now(timezone.utc)
         today = now.astimezone(HONG_KONG).date()
-        attention, blocked = self._discover(today)
+        attention, blocked, unverified = self._discover(today)
         self._schedule_reminders(now)
         with self.store.connect() as db:
             pending = db.execute("SELECT * FROM offer_notices WHERE status='pending' AND (retry_at IS NULL OR retry_at<=?)",
@@ -300,14 +332,14 @@ class OfferNotices:
         results = []
         for row in pending:
             episode = row['episode_id']
-            if episode in blocked:
+            if episode in unverified:
                 continue
             payload = json.loads(row['payload'])
-            opening = date.fromisoformat(payload['opening_date'])
-            closing = date.fromisoformat(payload['closing_date']) if payload.get('closing_date') else None
-            if opening > today:
-                continue
-            state = self._send(episode, payload, late=opening < today) if opening == today or (closing and today < closing) else 'expired'
+            opening = date.fromisoformat(payload['opening_date']) if payload.get('opening_date') else None
+            # Discovery is independent of both date parsing and article state.
+            # Dates govern only the separate fixed-morning reminder schedule.
+            state = self._send(episode, payload, late=bool(opening and opening < today),
+                               on_opening_day=opening == today)
             attempt = row['attempts'] + 1
             retry = now.timestamp() + (60, 300, 900, 1800)[min(attempt, 4)-1] if state == 'retryable' else None
             with self.store.connect() as db:

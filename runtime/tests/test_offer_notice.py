@@ -9,7 +9,7 @@ from unittest.mock import patch, Mock
 import fitz
 from hkipo.delivery import BeforeArticleDelivery, sha
 from hkipo.models import DocumentEvent
-from hkipo.offer_notice import OfferNotices, opening_dates
+from hkipo.offer_notice import OfferNotices, opening_dates, official_timetable
 from hkipo.store import StateStore
 
 
@@ -62,22 +62,125 @@ class OfferNoticeTests(unittest.TestCase):
         self.assertEqual(self.worker().cycle(self.now)['results'],[])
         self.sender.assert_called_once()
 
-    def test_separate_registration_date_is_excluded_and_conflicting_documents_do_not_send(self):
+    def test_separate_registration_date_is_excluded_and_conflict_blocks_only_date_reminders(self):
         dates=opening_dates('香港公開發售開始 . . .\n2026年11月27日\n香港公開發售開始辦理認購申請登記. . . 2026年12月2日')
         self.assertEqual([day.isoformat() for day in dates],['2026-11-27'])
         self.add('09991',other_day='2026年11月28日')
         self.assertIn('offer_timetable_not_verified',self.notices.cycle(self.now)['attention'])
+        message = self.sender.call_args.args[1]
+        self.assertIn('发现港交所正式招股文件，招股日期待核验', message.get_content())
+        self.assertNotIn('2026-11-27', message.get_content())
+        self.assertNotIn('2026-11-28', message.get_content())
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM offer_notice_reminders').fetchone()[0], 0)
+        self.assertEqual(self.worker().cycle(self.now)['results'], [])
+        self.sender.assert_called_once()
+
+    def test_missing_timetable_sends_discovery_despite_blocked_article_and_never_replays(self):
+        self.add('09991', opening='日期格式待核驗')
+        self.store.research_run('a' * 64, {'event': {'episode_id': 'offer-09991', 'kind': 'offer'},
+                                         'writer_result': {'status': 'needs_source'}}, 'blocked')
+        with patch('hkipo.offer_notice.current_article', side_effect=AssertionError('discovery must not wait for writing')):
+            result = self.notices.cycle(self.now)
+        self.assertEqual(result['results'][0]['status'], 'confirmed')
+        self.assertIn('offer_timetable_not_verified', result['attention'])
+        message = self.sender.call_args.args[1]
+        self.assertIn('新股发现提醒', message['Subject'])
+        self.assertIn('发现港交所正式招股文件，招股日期待核验', message.get_content())
+        self.assertIn('文章经独立审核后将另行发送', message.get_content())
+        self.assertIn('https://www1.hkexnews.hk/listedco/099910.pdf', message.get_content())
+        self.assertNotIn('公开招股开始日期为', message.get_content())
+        self.assertEqual(self.worker().cycle(self.now + timedelta(minutes=5))['results'], [])
+        self.sender.assert_called_once()
+
+    def test_later_timetable_same_classification_schedules_without_resending_discovery(self):
+        start = self.morning()
+        self.add('09991', opening='日期格式待核驗')
+        self.notices.cycle(start)
+        self.sender.assert_called_once()
+        self.add('09991')
+        self.assertEqual(self.worker().cycle(start + timedelta(minutes=5))['results'], [])
+        self.sender.assert_called_once()
+        with self.store.connect() as db:
+            notice = db.execute('SELECT payload,status,attempts FROM offer_notices').fetchone()
+            reminders = db.execute('SELECT slot,status FROM offer_notice_reminders ORDER BY slot').fetchall()
+        self.assertEqual(notice['status'], 'confirmed')
+        self.assertEqual(notice['attempts'], 1)
+        self.assertEqual(json.loads(notice['payload'])['opening_date'], '2026-11-27')
+        self.assertEqual([(r['slot'], r['status']) for r in reminders], [('07:15', 'pending'), ('08:45', 'pending')])
+        with patch('hkipo.offer_notice.current_article', return_value=('尚未完成：等待补充或重新核实正式来源。', None)):
+            result = self.worker().cycle(start + timedelta(minutes=15))
+        self.assertEqual([r.get('slot') for r in result['results']], ['07:15'])
+        self.assertIn('等待补充或重新核实正式来源', self.sender.call_args.args[1].get_content())
+        self.assertEqual(self.sender.call_count, 2)
+
+    def test_unverified_document_bytes_cannot_be_used_for_new_discovery(self):
+        self.add('09991', opening='日期格式待核驗')
+        (self.root / '09991-prospectus.pdf').write_bytes(b'changed evidence')
+        result = self.notices.cycle(self.now)
+        self.assertIn('offer_discovery_not_verified', result['attention'])
         self.sender.assert_not_called()
 
-    def test_new_day_schedule_and_preflight_retry(self):
+    def test_unknown_discovery_outcome_stays_ambiguous_when_dates_are_later_verified(self):
+        self.add('09991', opening='日期格式待核驗')
+        self.sender.side_effect = TimeoutError
+        self.assertEqual(self.notices.cycle(self.now)['results'][0]['status'], 'needs_reconciliation')
+        self.add('09991')
+        result = self.worker().cycle(self.now + timedelta(minutes=5))
+        self.assertEqual(result['results'], [])
+        self.assertIn('offer_email_outcome_unconfirmed', result['attention'])
+        with self.store.connect() as db:
+            row = db.execute('SELECT payload,status FROM offer_notices').fetchone()
+        self.assertEqual(json.loads(row['payload'])['opening_date'], '2026-11-27')
+        self.assertEqual(row['status'], 'needs_reconciliation')
+        self.sender.assert_called_once()
+
+    def test_public_and_preferential_offer_timetable_uses_offer_opening_not_registration(self):
+        # Synthetic version of a formal combined public/preferential-offer
+        # timetable: application registration opens on the closing day.
+        opening = '香港公開發售及優先發售開始 . . . 2026年12月8日\n（星期二）上午九時正'
+        registration = '開始辦理香港公開發售及優先發售申請登記\n(3) . . . 2026年12月11日\n（星期五）上午十一時四十五分'
+        closing = '截止辦理香港公開發售及優先發售申請登記\n(3) . . . 2026年12月11日\n（星期五）中午十二時正'
+        self.assertEqual({day.isoformat() for day in opening_dates(opening + '\n' + registration)}, {'2026-12-08'})
+        self.assertEqual(opening_dates(registration), set())
+        self.assertEqual(opening_dates('香港公開發售及優先發售開始辦理認購申請登記 . . . 2026年12月11日'), set())
+        self.assertEqual({day.isoformat() for day in opening_dates('香港公开发售及优先发售开始 . . . 2026年12月8日')}, {'2026-12-08'})
+        audit = []
+        for role in ('announcement', 'prospectus'):
+            path = self.root / f'combined-{role}.pdf'
+            with fitz.open() as document:
+                # Split the announcement's timetable across pages; the
+                # prospectus keeps opening and registration rows together.
+                sections = [opening + '\n' + registration, closing] if role == 'announcement' else [opening + '\n' + registration + '\n' + closing]
+                for section in sections:
+                    document.new_page().insert_text((25, 50), section, fontname='china-t')
+                document.save(path)
+            url = f'https://www1.hkexnews.hk/listedco/combined-{role}.pdf'
+            audit.append({'cover': {'pass': True, 'document_role': role, 'path': str(path), 'sha256': sha(path.read_bytes())},
+                          'official_evidence': [{'url': url, 'role': role, 'stock_code': '09991'}]})
+        start, close, sources = official_timetable({'stock_code': '09991', 'audit': audit})
+        self.assertEqual(start.isoformat(), '2026-12-08')
+        self.assertEqual(close.isoformat(), '2026-12-11')
+        self.assertEqual(len(sources), 2)
+
+    def test_future_opening_sends_discovery_immediately_with_actual_date(self):
         self.add('09991',opening='2026年11月28日')
-        self.notices.cycle(self.now);self.sender.assert_not_called()
-        next_day=self.now+timedelta(days=1)
+        self.assertEqual(self.notices.cycle(self.now)['results'][0]['status'], 'confirmed')
+        message = self.sender.call_args.args[1]
+        self.assertIn('2026-11-28', message.get_content())
+        self.assertNotIn('今天', message.get_content())
+        self.assertNotIn('补发', message['Subject'])
+        result = self.worker().cycle(self.now + timedelta(days=1))
+        self.assertEqual([r.get('slot') for r in result['results']], ['08:45'])
+        self.assertEqual(self.sender.call_count, 2)
+
+    def test_discovery_preflight_retry(self):
+        self.add('09991')
         self.sender.side_effect=BeforeArticleDelivery('temporary')
-        self.assertEqual(self.notices.cycle(next_day)['results'][0]['status'],'retryable')
-        self.assertEqual(self.worker().cycle(next_day+timedelta(seconds=30))['results'],[])
+        self.assertEqual(self.notices.cycle(self.now)['results'][0]['status'],'retryable')
+        self.assertEqual(self.worker().cycle(self.now+timedelta(seconds=30))['results'],[])
         self.sender.side_effect=lambda cfg,msg,recipient: {'smtp_accepted':True,'message_id':msg['Message-ID']}
-        self.assertEqual(self.worker().cycle(next_day+timedelta(seconds=61))['results'][0]['status'],'confirmed')
+        self.assertEqual(self.worker().cycle(self.now+timedelta(seconds=61))['results'][0]['status'],'confirmed')
 
     def test_ambiguous_delivery_never_replays(self):
         self.add('09991')
