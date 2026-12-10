@@ -218,12 +218,26 @@ class WeChatIPWatch:
         _, account = self._config()
         required = _ips(required_ips) if required_ips is not None else None
         with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             query = "UPDATE wechat_ip_watch SET user_confirmed_at=?,next_probe_at=? WHERE account_sha256=? AND status='blocked'"
             args = [stamp, stamp, account]
             if required is not None:
                 query += ' AND ip_key=?'; args.append(fingerprint(required))
             count = db.execute(query, args).rowcount
-        return {'status': 'verification_pending', 'account_sha256': account,
+            status = 'verification_pending'
+            if not count:
+                query = "SELECT episode_id FROM wechat_ip_watch WHERE account_sha256=? AND status='recovered'"
+                args = [account]
+                if required is not None:
+                    query += ' AND ip_key=?'; args.append(fingerprint(required))
+                row = db.execute(query + ' ORDER BY opened_at DESC LIMIT 1', args).fetchone()
+                if row:
+                    count = db.execute('UPDATE wechat_ip_watch SET user_confirmed_at=? WHERE episode_id=?',
+                                       (stamp, row['episode_id'])).rowcount
+                    status = 'access_already_verified'
+                else:
+                    status = 'no_matching_episode'
+        return {'status': status, 'account_sha256': account,
                 'user_confirmed_at': stamp, 'episodes': count, 'recovered_research_ids': []}
 
     def token_restored(self, required_ips=None, account=None, now=None):

@@ -184,6 +184,50 @@ class IPWatchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.watch.token_restored(account=original, now=self.now)
 
+    def test_late_confirmation_records_latest_recovery_without_reprobe_or_resend(self):
+        first = self.watch.blocked(['203.0.113.8'], now=self.now)
+        self.watch.probe(self.client, self.now + timedelta(seconds=60))
+        latest = self.watch.blocked(['203.0.113.8'], now=self.now + timedelta(seconds=120))
+        self.watch.probe(self.client, self.now + timedelta(seconds=180))
+        before = {row['episode_id']: row for row in self.watch.state()}
+        token_calls, mail_calls = self.client.token.call_count, self.sender.call_count
+        confirmed_at = self.now + timedelta(seconds=200)
+        result = self.worker().confirm_updated(['203.0.113.8'], confirmed_at)
+        self.assertEqual(result['status'], 'access_already_verified')
+        self.assertEqual(result['episodes'], 1)
+        self.assertEqual(result['recovered_research_ids'], [])
+        after = {row['episode_id']: row for row in self.watch.state()}
+        expected = {key: dict(value) for key, value in before.items()}
+        expected[latest['episode_id']]['user_confirmed_at'] = confirmed_at.timestamp()
+        self.assertEqual(after, expected)
+        self.assertIsNone(after[first['episode_id']]['user_confirmed_at'])
+        self.assertEqual(self.client.token.call_count, token_calls)
+        self.assertEqual(self.sender.call_count, mail_calls)
+
+    def test_new_block_confirmation_leaves_history_and_wrong_ip_untouched(self):
+        first = self.watch.blocked(['203.0.113.8'], now=self.now)
+        self.watch.probe(self.client, self.now + timedelta(seconds=60))
+        latest = self.watch.blocked(['203.0.113.8'], now=self.now + timedelta(seconds=120))
+        before = {row['episode_id']: row for row in self.watch.state()}
+        token_calls, mail_calls = self.client.token.call_count, self.sender.call_count
+        missing = self.watch.confirm_updated(['203.0.113.99'], self.now + timedelta(seconds=125))
+        self.assertEqual(missing['status'], 'no_matching_episode')
+        self.assertEqual(missing['episodes'], 0)
+        self.assertEqual({row['episode_id']: row for row in self.watch.state()}, before)
+        confirmed_at = self.now + timedelta(seconds=130)
+        result = self.watch.confirm_updated(['203.0.113.8'], confirmed_at)
+        self.assertEqual(result['status'], 'verification_pending')
+        self.assertEqual(result['episodes'], 1)
+        after = {row['episode_id']: row for row in self.watch.state()}
+        expected = {key: dict(value) for key, value in before.items()}
+        expected[latest['episode_id']].update(user_confirmed_at=confirmed_at.timestamp(),
+                                            next_probe_at=confirmed_at.timestamp())
+        self.assertEqual(after, expected)
+        self.assertEqual(after[first['episode_id']]['status'], 'recovered')
+        self.assertEqual(after[latest['episode_id']]['status'], 'blocked')
+        self.assertEqual(self.client.token.call_count, token_calls)
+        self.assertEqual(self.sender.call_count, mail_calls)
+
     def test_validation_rejects_raw_error_text_and_unsafe_ids(self):
         for value in [['203.0.113.8?secret=unsafe'], ['invalid IP text'], ['fe80::1%en0'], {'ip': '203.0.113.8'}]:
             with self.assertRaises(ValueError): self.watch.blocked(value, now=self.now)
