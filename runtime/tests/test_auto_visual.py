@@ -65,13 +65,13 @@ class AutoVisualTests(unittest.TestCase):
     def test_quota_deferred_is_persisted_without_draft(self):
         now = time.time()
         observation = evaluate_limits({'rateLimits': {'limitId': 'codex', 'primary': {
-            'windowDurationMins': 300, 'usedPercent': 80, 'resetsAt': now+300}}}, now=now)
+            'windowDurationMins': 300, 'usedPercent': 100, 'resetsAt': now+300}}}, now=now)
         def worker(*args, **kwargs):
             observed = kwargs['quota_check']()
             return {'status': 'quota_stopped', 'batches_called': 0,
                     'quota_observations': [{'observation': observed}]}
         status, _, models, _ = self.invoke(worker, quota=QuotaDeferred(observation))
-        self.assertEqual(status['reason'], 'quota_reserve')
+        self.assertEqual(status['reason'], 'quota_window_exhausted')
         self.assertIn('quota_defer', status)
         self.assertEqual(models, [])
 

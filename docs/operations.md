@@ -34,7 +34,7 @@ python -m hkipo quota --settings config/local.json
 python -m hkipo watch --config config/service.json --classify --work --enable-writer
 ```
 
-写作使用既有 Codex CLI 登录；当前代码默认模型为 `gpt-6.1-sol`，需要所用 CLI/账号支持它。单篇 `write` 可用 `--model` 选择模型。额度读取失败会暂停，不绕过保护切换账号；默认保留 20% 额度，并按实际窗口恢复时间续做。
+写作使用既有 Codex CLI 登录；当前代码默认模型为 `gpt-6.1-sol`，需要所用 CLI/账号支持它。单篇 `write` 可用 `--model` 选择模型。额度读取失败会暂停，不绕过保护切换账号；默认不预留额度，剩余额度大于 0 时可继续；实际窗口耗尽后按真实恢复时间续做。
 
 独立写作与审核以完整 PDF、事实底稿和冻结版本交接。审核失败后依次定点修订、重新核对正式原文，并以已证实的事实收窄表述；每轮重新独立审核，保留较好的检查点。正式证据仍有缺口时，工作进度和下一次检查时间留在本地。港交所资料更新后，相关稿件可自动重新进入审核。
 

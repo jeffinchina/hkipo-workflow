@@ -217,7 +217,7 @@ class WorkerQuotaDeferralTests(unittest.TestCase):
     def observation(self, now):
         from hkipo.quota import evaluate_limits
         return evaluate_limits({'rateLimits': {'limitId': 'codex', 'primary': {
-            'windowDurationMins': 300, 'usedPercent': 80, 'resetsAt': now.timestamp()+300}}}, now=now.timestamp())
+            'windowDurationMins': 300, 'usedPercent': 100, 'resetsAt': now.timestamp()+300}}}, now=now.timestamp())
 
     def test_worker_structured_defer_preserved_but_plain_defer_blocked(self):
         from hkipo.quota import quota_deferral

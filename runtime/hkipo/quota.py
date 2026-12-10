@@ -111,7 +111,8 @@ def read_limits(timeout=25, executable=None, settings_path=None):
             stream.close()
 
 
-def evaluate_limits(limits, reserve=.2, limit_id="codex", now=None):
+def evaluate_limits(limits, reserve=0, limit_id="codex", now=None):
+    """Stop at real quota limits; a reserve requires an explicit caller option."""
     now = time.time() if now is None else now
     buckets = limits.get("rateLimitsByLimitId")
     bucket = buckets.get(limit_id) if buckets else limits.get("rateLimits")
@@ -156,8 +157,8 @@ def evaluate_limits(limits, reserve=.2, limit_id="codex", now=None):
                        and isinstance(w.get("usedPercent"), (int, float))
                        and w["usedPercent"] >= 100 for w in windows)
     crossed = [w for w in active_windows if (100 - w["usedPercent"]) / 100 <= reserve]
-    exhausted = [w for w in windows if w["windowDurationMins"] > 300
-                 and isinstance(w.get('usedPercent'), (int, float)) and w['usedPercent'] >= 100]
+    exhausted = [w for w in windows if isinstance(w.get('usedPercent'), (int, float))
+                 and w['usedPercent'] >= 100]
     blocking = crossed + [w for w in exhausted if w not in crossed]
     # Account/spend flags do not identify a verified recovery window. Never
     # pretend the five-hour reset clears an unknown hard limit.
@@ -178,7 +179,7 @@ def evaluate_limits(limits, reserve=.2, limit_id="codex", now=None):
             "window_duration_mins": 10080 if weekly_only else 300}
 
 
-def quota_gate(reserve=.2, settings_path=None):
+def quota_gate(reserve=0, settings_path=None):
     last_error = None
     for _ in range(2):
         try:

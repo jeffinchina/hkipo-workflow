@@ -12,9 +12,18 @@ class QuotaTests(unittest.TestCase):
     def test_window_duration_not_primary_and_review_excluded(self):
         self.assertEqual(evaluate_limits(self.limits(), now=1000)["remaining"], .75)
 
-    def test_boundary_equality_preserves_reserve(self):
-        self.assertFalse(evaluate_limits(self.limits(80), now=1000)["allowed"])
-        self.assertTrue(evaluate_limits(self.limits(79), now=1000)["allowed"])
+    def test_default_allows_remaining_quota_until_exhausted(self):
+        for used in [79, 80, 99]:
+            result = evaluate_limits(self.limits(used), now=1000)
+            self.assertTrue(result["allowed"])
+            self.assertEqual(result["reserve"], 0)
+        exhausted = evaluate_limits(self.limits(100), now=1000)
+        self.assertFalse(exhausted["allowed"])
+        self.assertEqual(exhausted["defer_reason"], "quota_window_exhausted")
+
+    def test_explicit_reserve_preserves_its_boundary(self):
+        self.assertFalse(evaluate_limits(self.limits(80), reserve=.2, now=1000)["allowed"])
+        self.assertTrue(evaluate_limits(self.limits(79), reserve=.2, now=1000)["allowed"])
 
     def test_unverified_not_unlimited(self):
         for limits in [{}, self.limits()]:
@@ -66,8 +75,9 @@ class WeeklyPlanTests(unittest.TestCase):
 
     def test_weekly_reserve_exhaustion_and_hard_flags(self):
         from hkipo.quota import quota_deferral
-        self.assertTrue(evaluate_limits(self.limits(79), now=1000)['allowed'])
-        for used in [80, 100]:
+        for used in [79, 80, 99]:
+            self.assertTrue(evaluate_limits(self.limits(used), now=1000)['allowed'])
+        for used in [100]:
             result = evaluate_limits(self.limits(used), now=1000)
             self.assertFalse(result['allowed'])
             self.assertEqual(quota_deferral(result, now=1000)['retry_at'], 3120)
@@ -77,6 +87,14 @@ class WeeklyPlanTests(unittest.TestCase):
             result = evaluate_limits(limits, now=1000)
             self.assertFalse(result['allowed']); self.assertTrue(result['hard_limit'])
             self.assertIsNone(quota_deferral(result, now=1000))
+
+    def test_weekly_reserve_requires_explicit_call_option(self):
+        from hkipo.quota import quota_deferral
+        result = evaluate_limits(self.limits(80), reserve=.2, now=1000)
+        self.assertFalse(result['allowed'])
+        self.assertEqual(result['reserve'], .2)
+        self.assertEqual(quota_deferral(result, now=1000)['retry_at'], 3120)
+        self.assertTrue(evaluate_limits(self.limits(80), now=1000)['allowed'])
 
 
 class QuotaDeferralTests(unittest.TestCase):
@@ -104,11 +122,21 @@ class QuotaDeferralTests(unittest.TestCase):
     def test_gate_typed_observation_and_no_model(self):
         from unittest.mock import patch
         from hkipo.quota import quota_gate, QuotaDeferred
-        with patch('hkipo.quota.time.time', return_value=1000), patch('hkipo.quota.read_limits', return_value=self.limits(80)) as read:
+        with patch('hkipo.quota.time.time', return_value=1000), patch('hkipo.quota.read_limits', return_value=self.limits(100)) as read:
             with self.assertRaises(QuotaDeferred) as error:
                 quota_gate()
             self.assertEqual(error.exception.observation['blocking_resets_at'], 2000)
             self.assertEqual(read.call_count, 1)
+
+    def test_gate_default_does_not_reserve_twenty_percent(self):
+        from unittest.mock import patch
+        from hkipo.quota import quota_gate
+        for limits in [self.limits(80), self.limits(99), WeeklyPlanTests().limits(80), WeeklyPlanTests().limits(99)]:
+            with patch('hkipo.quota.time.time', return_value=1000), patch('hkipo.quota.read_limits', return_value=limits) as read:
+                result = quota_gate()
+                self.assertTrue(result['allowed'])
+                self.assertEqual(result['reserve'], 0)
+                self.assertEqual(read.call_count, 1)
 
 
 if __name__ == "__main__":

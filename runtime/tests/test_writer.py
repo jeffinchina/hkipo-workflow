@@ -63,12 +63,12 @@ class WriterQuotaDeferralTests(unittest.TestCase):
         import time
         now = time.time()
         observation = evaluate_limits({'rateLimits': {'limitId': 'codex', 'primary': {
-            'windowDurationMins': 300, 'usedPercent': 80, 'resetsAt': now+300}}}, now=now)
+            'windowDurationMins': 300, 'usedPercent': 100, 'resetsAt': now+300}}}, now=now)
         with tempfile.TemporaryDirectory() as tmp, patch('hkipo.writer._write_article', side_effect=QuotaDeferred(observation)):
             status = write_article({'event_id': 'fake'}, [], tmp, '/fake')
             self.assertEqual(status['status'], 'deferred')
             self.assertEqual(status['quota_defer']['retry_at'], now+420)
-            self.assertEqual(json.loads((Path(tmp)/'status.json').read_text())['reason'], 'quota_reserve')
+            self.assertEqual(json.loads((Path(tmp)/'status.json').read_text())['reason'], 'quota_window_exhausted')
 
 
 if __name__ == "__main__":
