@@ -67,18 +67,18 @@ def _api_error(error):
 
 class WeChatIPWatch:
     def __init__(self, store, config_path, *, sender=smtp_send,
-                 authorized=False, probe_interval=60,
-                 monitor_idle=False, idle_probe_interval=300):
+                 authorized=False, probe_interval=18000,
+                 monitor_idle=False, idle_probe_interval=18000, baseline_ips=None):
         if type(authorized) is not bool:
             raise ValueError('Explicit delivery authorization required')
         if type(monitor_idle) is not bool:
             raise ValueError('Explicit idle monitoring flag required')
         if (isinstance(probe_interval, bool) or not isinstance(probe_interval, (int, float))
-                or not math.isfinite(probe_interval) or not 1 <= probe_interval <= 60):
-            raise ValueError('IP recovery probe interval must be at most 60 seconds')
+                or not math.isfinite(probe_interval) or not 1 <= probe_interval <= 18000):
+            raise ValueError('IP recovery probe interval must be at most 18000 seconds')
         if (isinstance(idle_probe_interval, bool) or not isinstance(idle_probe_interval, (int, float))
-                or not math.isfinite(idle_probe_interval) or not 1 <= idle_probe_interval <= 300):
-            raise ValueError('Idle IP monitoring interval must be at most 300 seconds')
+                or not math.isfinite(idle_probe_interval) or not 1 <= idle_probe_interval <= 18000):
+            raise ValueError('Idle IP monitoring interval must be at most 18000 seconds')
         self.store = store
         self.config_path = config_path
         self.sender = sender
@@ -86,6 +86,7 @@ class WeChatIPWatch:
         self.probe_interval = float(probe_interval)
         self.monitor_idle = monitor_idle
         self.idle_probe_interval = float(idle_probe_interval)
+        self.baseline_ips = _ips(baseline_ips) if baseline_ips is not None else None
         with self.store.connect() as db:
             db.execute('''CREATE TABLE IF NOT EXISTS wechat_ip_watch (
                 episode_id TEXT PRIMARY KEY, account_sha256 TEXT NOT NULL,
@@ -104,6 +105,79 @@ class WeChatIPWatch:
             db.execute('''CREATE TABLE IF NOT EXISTS wechat_ip_watch_health (
                 account_sha256 TEXT PRIMARY KEY, last_probe_at REAL NOT NULL,
                 next_probe_at REAL NOT NULL, status TEXT NOT NULL, error TEXT NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS wechat_ip_watch_observed (
+                account_sha256 TEXT PRIMARY KEY, observed_ips TEXT NOT NULL,
+                observed_at REAL NOT NULL, source TEXT NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS wechat_ip_watch_notice_scope (
+                episode_id TEXT PRIMARY KEY, notification_ips TEXT NOT NULL,
+                previous_ips TEXT NOT NULL, change_verified INTEGER NOT NULL,
+                suppression_reason TEXT NOT NULL)''')
+
+    def _observation(self, db, account, now):
+        """Seed only from explicit knowledge; token success never supplies an IP."""
+        known = db.execute('SELECT * FROM wechat_ip_watch_observed WHERE account_sha256=?',
+                           (account,)).fetchone()
+        if known is not None:
+            return json.loads(known['observed_ips'])
+        history = db.execute("SELECT required_ips,last_seen_at FROM wechat_ip_watch "
+                             "WHERE account_sha256=? AND status='recovered' AND user_confirmed_at IS NOT NULL "
+                             "ORDER BY recovered_at DESC,opened_at DESC LIMIT 1", (account,)).fetchone()
+        if history is not None and _ips(json.loads(history['required_ips'])):
+            values = _ips(json.loads(history['required_ips']))
+            source, stamp = 'user_confirmed_and_access_restored', history['last_seen_at']
+        elif self.baseline_ips:
+            values = self.baseline_ips
+            source, stamp = 'explicit_baseline', now
+        else:
+            return None
+        db.execute('INSERT INTO wechat_ip_watch_observed VALUES(?,?,?,?)',
+                   (account, json.dumps(values), stamp, source))
+        return values
+
+    def _classify_change(self, db, account, required, now):
+        previous = self._observation(db, account, now)
+        pending = set()
+        for row in db.execute('''SELECT w.required_ips,w.notification_status,s.notification_ips,s.change_verified
+                FROM wechat_ip_watch w LEFT JOIN wechat_ip_watch_notice_scope s USING(episode_id)
+                WHERE w.account_sha256=? AND w.status='blocked' ''', (account,)):
+            if row['notification_ips'] is not None:
+                if row['change_verified']:
+                    pending.update(_ips(json.loads(row['notification_ips'])))
+            elif not row['notification_status'].startswith('suppressed'):
+                # Legacy notices may already have been transmitted. Preserve
+                # their fence even when the newer scope metadata is absent.
+                pending.update(_ips(json.loads(row['required_ips'])))
+        if not required:
+            return [], previous or [], False, 'suppressed_unverified_ip'
+        if previous is None:
+            new, verified, reason = [], False, 'suppressed_initial_baseline'
+        else:
+            unseen = set(required) - set(previous)
+            new = sorted(unseen - pending)
+            verified = bool(unseen)
+            reason = '' if new else ('suppressed_pending_ip' if unseen else 'suppressed_same_ip')
+        db.execute('''INSERT INTO wechat_ip_watch_observed VALUES(?,?,?,?)
+            ON CONFLICT(account_sha256) DO UPDATE SET observed_ips=excluded.observed_ips,
+            observed_at=excluded.observed_at,source=excluded.source''',
+                   (account, json.dumps(required), now,
+                    'wechat_40164_initial_observation' if previous is None else 'wechat_40164_observation'))
+        return new, previous or [], verified, reason
+
+    def baseline_state(self, now=None):
+        """Initialize/read the configured account's baseline without any HTTP."""
+        if not self.authorized:
+            return {'status': 'disabled'}
+        stamp = _timestamp(now)
+        _, account = self._config()
+        with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            self._observation(db, account, stamp)
+            row = db.execute('SELECT * FROM wechat_ip_watch_observed WHERE account_sha256=?', (account,)).fetchone()
+        if row is None:
+            return {'status': 'unknown', 'account_sha256': account, 'observed_ips': []}
+        return {'status': 'known', 'account_sha256': account,
+                'observed_ips': json.loads(row['observed_ips']),
+                'observed_at': row['observed_at'], 'source': row['source']}
 
     def _config(self):
         cfg = load_private_config(self.config_path)
@@ -132,6 +206,13 @@ class WeChatIPWatch:
             state = 'confirmed' if prior['status'] == 'confirmed' else 'needs_reconciliation'
             self._notice_state(episode_id, state)
             return {'status': state}
+        with self.store.connect() as db:
+            scope = db.execute('SELECT * FROM wechat_ip_watch_notice_scope WHERE episode_id=?',
+                               (episode_id,)).fetchone()
+        if scope is None or not scope['change_verified'] or not json.loads(scope['notification_ips']):
+            reason = scope['suppression_reason'] if scope is not None else 'suppressed_unverified_change'
+            self._notice_state(episode_id, reason)
+            return {'status': reason}
         if row['notification_retry_at'] is not None and row['notification_retry_at'] > now:
             return {'status': 'retryable', 'retry_at': row['notification_retry_at']}
         try:
@@ -144,8 +225,8 @@ class WeChatIPWatch:
             recipients = email_recipients(cfg)
             if not all(cfg.get(k) for k in ('smtp_host', 'smtp_port', 'user', 'password')):
                 raise DeliveryError('email_configuration_incomplete')
-            required = json.loads(row['required_ips'])
-            addresses = '\n'.join(required) if required else '微信未返回可核验的出口IP，请核对当前服务器出口。'
+            required = json.loads(scope['notification_ips'])
+            addresses = '\n'.join(required)
             message = EmailMessage(policy=SMTP)
             message['From'] = cfg['user']
             message['To'] = recipient_header(recipients)
@@ -155,7 +236,7 @@ class WeChatIPWatch:
                 '公众号接口返回40164，当前出口IP未获微信接口白名单授权，私人草稿投递已暂停。\n\n'
                 '需要核对并添加的IP：\n' + addresses + '\n\n'
                 '请在微信公众平台后台更新IP白名单并保留仍需使用的旧项。\n'
-                '系统将按约一分钟的间隔自动复测取令牌接口；实际访问恢复后会记录状态并继续受阻草稿。\n'
+                '系统将按约5小时的间隔定时复测；你确认更新后可立即复测。实际访问恢复后会记录状态并继续受阻草稿。\n'
                 '文章邮件按原账本去重，不会因为草稿恢复而重新发送。\n'
                 '本提醒仅说明接口访问受阻，系统未读取或修改后台白名单。\n')
         except (OSError, ValueError, TypeError, RuntimeError):
@@ -187,7 +268,7 @@ class WeChatIPWatch:
                        (status, retry_at, episode_id))
 
     def blocked(self, required_ips, research_id=None, event_id=None, now=None):
-        """Record a verified 40164 error; notify independently of article work."""
+        """Record 40164; alert only on a verified, newly observed pending IP."""
         required = _ips(required_ips)
         rid, eid = _id(research_id), _id(event_id)
         stamp = _timestamp(now)
@@ -198,12 +279,30 @@ class WeChatIPWatch:
             row = db.execute("SELECT * FROM wechat_ip_watch WHERE account_sha256=? AND ip_key=? AND status='blocked' ORDER BY opened_at LIMIT 1",
                              (account, ip_key)).fetchone()
             if row is None:
+                new_ips, previous, changed, reason = self._classify_change(db, account, required, stamp)
                 episode = uuid.uuid4().hex
                 db.execute('''INSERT INTO wechat_ip_watch VALUES(
                     ?,?,?,?,'blocked',?,?,NULL,?,NULL,NULL,'wechat_api_error_40164','pending',NULL)''',
                            (episode, account, ip_key, json.dumps(required), stamp, stamp, stamp + self.probe_interval))
+                db.execute('INSERT INTO wechat_ip_watch_notice_scope VALUES(?,?,?,?,?)',
+                           (episode, json.dumps(new_ips), json.dumps(previous), int(changed), reason))
             else:
                 episode = row['episode_id']
+                # Persist the actual observation without granting a repeated or
+                # overlapping pending address a second notification allowance.
+                new_ips, previous, changed, reason = self._classify_change(db, account, required, stamp)
+                scope = db.execute('SELECT * FROM wechat_ip_watch_notice_scope WHERE episode_id=?',
+                                   (episode,)).fetchone()
+                if (new_ips and changed and scope is not None and
+                        not scope['change_verified'] and not json.loads(scope['notification_ips'])):
+                    # An initial/same-IP observation was deliberately silent.
+                    # If the address later truly changes back before recovery,
+                    # it is still entitled to its first (not a duplicate) alert.
+                    db.execute('''UPDATE wechat_ip_watch_notice_scope SET notification_ips=?,previous_ips=?,
+                        change_verified=1,suppression_reason='' WHERE episode_id=?''',
+                               (json.dumps(new_ips), json.dumps(previous), episode))
+                    db.execute("UPDATE wechat_ip_watch SET notification_status='pending',notification_retry_at=NULL WHERE episode_id=?",
+                               (episode,))
                 db.execute("UPDATE wechat_ip_watch SET last_seen_at=?,last_error='wechat_api_error_40164' WHERE episode_id=?",
                            (stamp, episode))
             if rid or eid:
@@ -268,7 +367,28 @@ class WeChatIPWatch:
                 'recovered_at': stamp if rows else None, 'recovered_research_ids': sorted(recovered)}
 
     def probe(self, client=None, now=None):
-        """At most one read-only token call per interval while access is blocked."""
+        """Read-only periodic check with observable effective configuration."""
+        result = self._probe(client, now)
+        result.update(configured_probe_interval_seconds=self.probe_interval,
+                      configured_idle_probe_interval_seconds=self.idle_probe_interval)
+        account = result.get('account_sha256')
+        if account:
+            with self.store.connect() as db:
+                pending = db.execute("SELECT MIN(next_probe_at) AS next_probe_at,MAX(last_probe_at) AS last_probe_at "
+                                     "FROM wechat_ip_watch WHERE account_sha256=? AND status='blocked'", (account,)).fetchone()
+                health = db.execute('SELECT * FROM wechat_ip_watch_health WHERE account_sha256=?', (account,)).fetchone()
+                observed = db.execute('SELECT * FROM wechat_ip_watch_observed WHERE account_sha256=?', (account,)).fetchone()
+            schedule = pending if pending['next_probe_at'] is not None else health
+            if schedule is not None:
+                result['next_probe_at'] = schedule['next_probe_at']
+                result['last_probe_at'] = schedule['last_probe_at']
+            if observed is not None:
+                result['ip_baseline'] = {'observed_ips': json.loads(observed['observed_ips']),
+                                         'observed_at': observed['observed_at'], 'source': observed['source']}
+        return result
+
+    def _probe(self, client=None, now=None):
+        """At most one read-only token call per configured periodic interval."""
         stamp = _timestamp(now)
         with self.store.connect() as db:
             pending = db.execute("SELECT 1 FROM wechat_ip_watch WHERE status='blocked' LIMIT 1").fetchone()
@@ -282,6 +402,8 @@ class WeChatIPWatch:
             return {'status': 'blocked', 'error': 'ip_watch_configuration_unavailable',
                     'recovered_research_ids': [], 'notification': []}
         with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            self._observation(db, account, stamp)
             rows = db.execute("SELECT * FROM wechat_ip_watch WHERE account_sha256=? AND status='blocked' ORDER BY opened_at", (account,)).fetchall()
         if not rows:
             if self.monitor_idle:
@@ -386,5 +508,14 @@ class WeChatIPWatch:
     def state(self):
         """Safe persistent episode history for controller health reporting."""
         with self.store.connect() as db:
-            rows = db.execute('SELECT * FROM wechat_ip_watch ORDER BY opened_at,episode_id').fetchall()
-        return [self._state(row) for row in rows]
+            rows = db.execute('''SELECT w.*,s.notification_ips,s.change_verified,s.suppression_reason
+                FROM wechat_ip_watch w LEFT JOIN wechat_ip_watch_notice_scope s USING(episode_id)
+                ORDER BY opened_at,episode_id''').fetchall()
+        result = []
+        for row in rows:
+            item = self._state(row)
+            item.update(notification_ips=json.loads(row['notification_ips'] or '[]'),
+                        ip_change_verified=bool(row['change_verified']),
+                        suppression_reason=row['suppression_reason'])
+            result.append(item)
+        return result

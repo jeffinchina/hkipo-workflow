@@ -70,6 +70,45 @@ class PublisherIPWatchTests(unittest.TestCase):
             return dict(db.execute('SELECT * FROM publication_runs WHERE research_id=?',
                                    (rid,)).fetchone())
 
+    def test_five_hour_setting_is_passed_to_both_periodic_probes(self):
+        with patch('hkipo.publisher.WeChatIPWatch') as factory:
+            publisher = Publisher(self.settings, preparer=self.preparer, deliverer=self.sender)
+            publisher._ip_monitor()
+        self.assertEqual(factory.call_args.kwargs['probe_interval'], 18000)
+        self.assertEqual(factory.call_args.kwargs['idle_probe_interval'], 18000)
+        self.assertTrue(factory.call_args.kwargs['monitor_idle'])
+        with self.assertRaises(ValueError):
+            PublisherSettings(str(self.root), str(self.root / 'bad.db'),
+                              str(self.research), '/unused', ip_check_interval_seconds=True)
+
+    def test_known_ip_wait_cannot_bypass_five_hours_via_draft_retry(self):
+        rid = self.add_job(1)
+        self.sender.draft.return_value = self.ip_block()
+        before = time.time()
+        self.publisher.cycle()
+        self.assertGreaterEqual(self.publication(rid)['retry_at'], before + 18000)
+        self.assertLess(self.publication(rid)['retry_at'], time.time() + 18001)
+        with self.publisher.store.connect() as db:
+            db.execute('UPDATE publication_runs SET retry_at=0 WHERE research_id=?', (rid,))
+        self.watch.probe.return_value = {'status': 'blocked', 'recovered_research_ids': []}
+        second = self.publisher.cycle()
+        self.assertEqual(second['results'][0]['reason'], 'wechat_ip_whitelist_required')
+        self.sender.draft.assert_called_once()
+        self.sender.email.assert_called_once()
+        self.assertGreater(self.publication(rid)['retry_at'], time.time() + 17999)
+
+    def test_legacy_ip_wait_also_obeys_periodic_interval_while_blocked(self):
+        rid = self.add_job(1)
+        self.defer(rid, 'delivery_preflight_retry', error='wechat_token_unavailable')
+        with self.publisher.store.connect() as db:
+            db.execute('UPDATE publication_runs SET retry_at=0 WHERE research_id=?', (rid,))
+        self.watch.probe.return_value = {'status': 'blocked', 'recovered_research_ids': []}
+        result = self.publisher.cycle()
+        self.assertEqual(result['results'][0]['reason'], 'wechat_ip_whitelist_required')
+        self.preparer.assert_not_called()
+        self.sender.draft.assert_not_called()
+        self.assertGreater(self.publication(rid)['retry_at'], time.time() + 17999)
+
     def test_structured_40164_registers_corresponding_publication(self):
         rid = self.add_job(1)
         self.sender.draft.return_value = self.ip_block()

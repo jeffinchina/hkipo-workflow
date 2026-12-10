@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from hkipo.delivery import BeforeArticleDelivery, DeliveryError, sha
+from hkipo.delivery import BeforeArticleDelivery, DeliveryError, fingerprint, sha
 from hkipo.store import StateStore
 from hkipo.wechat_ip_watch import WeChatIPWatch
 
@@ -37,6 +37,11 @@ class IPWatchTests(unittest.TestCase):
         self.config.write_text(json.dumps(self.value))
 
     def worker(self, authorized=True, **kwargs):
+        # Short custom intervals isolate delivery/recovery safety checks below.
+        # Separate boundary tests exercise the production five-hour defaults.
+        kwargs.setdefault('probe_interval', 60)
+        kwargs.setdefault('idle_probe_interval', 300)
+        kwargs.setdefault('baseline_ips', ['203.0.113.1'])
         return WeChatIPWatch(self.store, self.config, sender=self.sender,
                              authorized=authorized, **kwargs)
 
@@ -119,7 +124,7 @@ class IPWatchTests(unittest.TestCase):
 
     def test_config_failure_is_retryable_and_does_not_reserve_mail(self):
         self.value['email'].pop('password'); self.save_config()
-        result = self.watch.blocked([], now=self.now)
+        result = self.watch.blocked(['203.0.113.8'], now=self.now)
         self.assertEqual(result['notification']['status'], 'retryable')
         self.sender.assert_not_called()
         with self.store.connect() as db:
@@ -152,12 +157,13 @@ class IPWatchTests(unittest.TestCase):
         self.assertEqual(result['recovered_research_ids'], ['a' * 64])
         self.assertEqual({r['status'] for r in self.watch.state()}, {'recovered'})
 
-    def test_same_ip_after_verified_recovery_is_a_new_notification_episode(self):
+    def test_same_ip_after_verified_recovery_is_not_a_new_ip_alert(self):
         first = self.watch.blocked(['203.0.113.8'], now=self.now)
         self.watch.probe(self.client, self.now + timedelta(seconds=60))
         second = self.worker().blocked(['203.0.113.8'], now=self.now + timedelta(seconds=120))
         self.assertNotEqual(first['episode_id'], second['episode_id'])
-        self.assertEqual(self.sender.call_count, 2)
+        self.sender.assert_called_once()
+        self.assertTrue(second['notification']['status'].startswith('suppressed'))
         self.assertEqual(len(self.watch.state()), 2)
 
     def test_user_confirmation_only_requests_real_probe(self):
@@ -232,7 +238,7 @@ class IPWatchTests(unittest.TestCase):
         for value in [['203.0.113.8?secret=unsafe'], ['invalid IP text'], ['fe80::1%en0'], {'ip': '203.0.113.8'}]:
             with self.assertRaises(ValueError): self.watch.blocked(value, now=self.now)
         with self.assertRaises(ValueError): self.watch.blocked(['203.0.113.8'], research_id='private/title\nbody', now=self.now)
-        with self.assertRaises(ValueError): self.worker(probe_interval=61)
+        with self.assertRaises(ValueError): self.worker(probe_interval=18001)
         with self.assertRaises(ValueError): self.worker(probe_interval=False)
         self.sender.assert_not_called()
 
@@ -294,6 +300,113 @@ class IPWatchTests(unittest.TestCase):
         self.assertEqual(self.worker().recovery_candidates(), [])
         self.watch.probe(self.client, self.now + timedelta(seconds=180))
         self.assertEqual(self.worker().recovery_candidates(), ['a' * 64, 'b' * 64])
+
+
+    def test_five_hour_idle_default_survives_restart_and_sends_no_heartbeat(self):
+        watch = WeChatIPWatch(self.store, self.config, sender=self.sender,
+                              authorized=True, monitor_idle=True,
+                              baseline_ips=['203.0.113.1'])
+        self.assertEqual(watch.probe_interval, 18000)
+        self.assertEqual(watch.idle_probe_interval, 18000)
+        self.assertEqual(watch.probe(self.client, self.now)['status'], 'healthy')
+        restarted = WeChatIPWatch(self.store, self.config, sender=self.sender,
+                                  authorized=True, monitor_idle=True)
+        restarted.probe(self.client, self.now + timedelta(seconds=17999))
+        self.client.token.assert_called_once()
+        result = restarted.probe(self.client, self.now + timedelta(seconds=18000))
+        self.assertEqual(result['status'], 'healthy')
+        self.assertEqual(self.client.token.call_count, 2)
+        self.sender.assert_not_called()
+        with self.store.connect() as db:
+            row = db.execute('SELECT * FROM wechat_ip_watch_health').fetchone()
+        self.assertEqual(row['next_probe_at'] - row['last_probe_at'], 18000)
+
+    def test_five_hour_blocked_default_does_not_reprobe_early(self):
+        watch = WeChatIPWatch(self.store, self.config, sender=self.sender,
+                              authorized=True, baseline_ips=['203.0.113.1'])
+        watch.blocked(['203.0.113.8'], 'a' * 64, now=self.now)
+        restarted = WeChatIPWatch(self.store, self.config, sender=self.sender,
+                                  authorized=True)
+        restarted.probe(self.client, self.now + timedelta(seconds=17999))
+        self.client.token.assert_not_called()
+        result = restarted.probe(self.client, self.now + timedelta(seconds=18000))
+        self.assertEqual(result['status'], 'recovered')
+        self.client.token.assert_called_once()
+        self.sender.assert_called_once()
+
+    def test_confirmation_requests_immediate_real_probe_before_five_hours(self):
+        watch = WeChatIPWatch(self.store, self.config, sender=self.sender,
+                              authorized=True, baseline_ips=['203.0.113.1'])
+        watch.blocked(['203.0.113.8'], now=self.now)
+        self.client.token.side_effect = WhitelistError('wechat_api_error_40164')
+        confirmed_at = self.now + timedelta(seconds=10)
+        watch.confirm_updated(['203.0.113.8'], confirmed_at)
+        self.assertEqual(watch.state()[0]['status'], 'blocked')
+        result = watch.probe(self.client, confirmed_at)
+        self.client.token.assert_called_once()
+        self.assertEqual(result['status'], 'blocked')
+        self.assertIsNone(watch.state()[0]['recovered_at'])
+
+    def test_same_or_unknown_ip_is_silent_even_when_polled_again(self):
+        same = self.watch.blocked(['203.0.113.1'], now=self.now)
+        unknown = self.watch.blocked([], now=self.now)
+        self.assertTrue(same['notification']['status'].startswith('suppressed'))
+        self.assertTrue(unknown['notification']['status'].startswith('suppressed'))
+        self.client.token.side_effect = WhitelistError('wechat_api_error_40164')
+        self.client.token.side_effect.required_ips = ('203.0.113.1',)
+        self.worker().probe(self.client, self.now + timedelta(seconds=60))
+        self.sender.assert_not_called()
+
+    def test_cold_start_without_baseline_only_records_first_observation(self):
+        watch = self.worker(baseline_ips=None)
+        first = watch.blocked(['203.0.113.8'], now=self.now)
+        self.assertTrue(first['notification']['status'].startswith('suppressed'))
+        self.worker(baseline_ips=None).blocked(['203.0.113.8'], now=self.now + timedelta(seconds=1))
+        self.sender.assert_not_called()
+        changed = self.worker(baseline_ips=None).blocked(['203.0.113.9'], now=self.now + timedelta(seconds=2))
+        self.assertEqual(changed['notification']['status'], 'confirmed')
+        self.sender.assert_called_once()
+        # The original baseline was never notified. A later observed return to
+        # it is a real change and may receive its first pending-IP alert.
+        returned = self.worker(baseline_ips=None).blocked(['203.0.113.8'], now=self.now + timedelta(seconds=3))
+        self.assertEqual(returned['notification']['status'], 'confirmed')
+        self.assertEqual(self.sender.call_count, 2)
+
+    def test_new_ip_only_once_across_restart_and_overlapping_groups(self):
+        self.watch.blocked(['203.0.113.8'], now=self.now)
+        second = self.worker().blocked(['203.0.113.8', '203.0.113.9'], now=self.now + timedelta(seconds=1))
+        self.assertEqual(second['notification']['status'], 'confirmed')
+        message = self.sender.call_args.args[1].get_content()
+        self.assertIn('203.0.113.9', message)
+        self.assertNotIn('203.0.113.8', message)
+        self.worker().blocked(['203.0.113.9', '203.0.113.8'], now=self.now + timedelta(seconds=2))
+        self.assertEqual(self.sender.call_count, 2)
+
+    def test_existing_user_confirmed_recovery_supplies_migration_baseline(self):
+        store = StateStore(self.root / 'legacy.sqlite3')
+        account = sha(self.value['wechat']['appid'].encode())
+        with store.connect() as db:
+            db.execute("""CREATE TABLE wechat_ip_watch (
+                episode_id TEXT PRIMARY KEY, account_sha256 TEXT NOT NULL,
+                ip_key TEXT NOT NULL, required_ips TEXT NOT NULL,
+                status TEXT NOT NULL, opened_at REAL NOT NULL,
+                last_seen_at REAL NOT NULL, last_probe_at REAL,
+                next_probe_at REAL NOT NULL, recovered_at REAL,
+                user_confirmed_at REAL, last_error TEXT NOT NULL,
+                notification_status TEXT NOT NULL, notification_retry_at REAL)""")
+            db.execute('INSERT INTO wechat_ip_watch VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                       ('legacy', account, fingerprint(['203.0.113.8']), json.dumps(['203.0.113.8']),
+                        'recovered', self.now.timestamp() - 300, self.now.timestamp() - 200,
+                        self.now.timestamp() - 100, self.now.timestamp() - 40,
+                        self.now.timestamp() - 100, self.now.timestamp() - 50,
+                        'token_probe_succeeded', 'confirmed', None))
+        watch = WeChatIPWatch(store, self.config, sender=self.sender, authorized=True)
+        same = watch.blocked(['203.0.113.8'], now=self.now)
+        self.assertTrue(same['notification']['status'].startswith('suppressed'))
+        self.sender.assert_not_called()
+        changed = watch.blocked(['203.0.113.9'], now=self.now + timedelta(seconds=1))
+        self.assertEqual(changed['notification']['status'], 'confirmed')
+        self.sender.assert_called_once()
 
 
 if __name__ == '__main__':

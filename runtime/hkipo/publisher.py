@@ -6,6 +6,7 @@ Historical acceptance is event-allowlisted. No public publishing API exists here
 from dataclasses import dataclass,field
 from datetime import datetime,timezone
 import json
+import os
 from pathlib import Path
 import re
 from .delivery import Deliverer,DeliveryError
@@ -30,6 +31,7 @@ class PublisherSettings:
     accepted_event_ids:list=field(default_factory=list)
     thumb_media_id:str|None=None
     poll_seconds:int=60
+    ip_check_interval_seconds:int=18000
     max_jobs:int=2
     offer_cover_paths:list=field(default_factory=list)
     def __post_init__(self):
@@ -38,6 +40,9 @@ class PublisherSettings:
         if not isinstance(self.accepted_event_ids,list) or any(not isinstance(x,str) or not x for x in self.accepted_event_ids):raise ValueError('Explicit acceptance event list required')
         if not isinstance(self.offer_cover_paths,list) or any(not isinstance(path,str) or not path for path in self.offer_cover_paths):raise ValueError('Offer cover paths must be a list of local files')
         if not 1<=self.max_jobs<=10 or self.poll_seconds<15:raise ValueError('Invalid bounded publisher settings')
+        if (type(self.ip_check_interval_seconds) is not int or
+                not 1<=self.ip_check_interval_seconds<=18000):
+            raise ValueError('IP check interval must be an integer from 1 to 18000 seconds')
 
 
 class Publisher:
@@ -59,7 +64,8 @@ class Publisher:
 
     def _retry(self,row,reason,report):
         previous=json.loads(row['previous_report']) if row['previous_report'] else {}
-        delays=(60,300,900,1800)
+        delays=((self.settings.ip_check_interval_seconds,) if reason=='wechat_ip_whitelist_required'
+                else (60,300,900,1800))
         attempt=min(previous.get('recovery_attempt',0)+1,len(delays)) if previous.get('reason')==reason else 1
         retry=datetime.now(timezone.utc).timestamp()+delays[attempt-1]
         return self._record(row['research_id'],'deferred',{**report,'reason':reason,'recovery_attempt':attempt,'retry_at':retry},retry)
@@ -80,7 +86,8 @@ class Publisher:
             cfg=self.settings
             self.ip_watch=WeChatIPWatch(self.store,cfg.private_config,
                 authorized=cfg.enable_deliveries and (cfg.production_accepted or cfg.acceptance_mode),
-                monitor_idle=True)
+                monitor_idle=True,probe_interval=cfg.ip_check_interval_seconds,
+                idle_probe_interval=cfg.ip_check_interval_seconds)
         return self.ip_watch
 
     def _resume_verified_ip_jobs(self, research_ids):
@@ -130,6 +137,15 @@ class Publisher:
             for row in rows:
                 rid=row['research_id']
                 try:
+                    previous=json.loads(row['previous_report']) if row['previous_report'] else {}
+                    legacy_ip_wait=(previous.get('reason')=='delivery_preflight_retry' and
+                                    previous.get('draft',{}).get('error')=='wechat_token_unavailable')
+                    if ((previous.get('reason')=='wechat_ip_whitelist_required' or legacy_ip_wait) and
+                            ip_state.get('status')=='blocked'):
+                        report={key:value for key,value in previous.items()
+                                if key not in {'reason','recovery_attempt','retry_at'}}
+                        results.append(self._retry(row,'wechat_ip_whitelist_required',report))
+                        continue
                     payload=json.loads(row['payload'])
                     if not cfg.acceptance_mode and payload.get('event',{}).get('kind','offer')!='offer':
                         results.append(self._record(rid,'material_only',{'reason':'v06_author_reply_route'}));continue
@@ -211,7 +227,10 @@ class Publisher:
         while not stop.is_set():
             try:last=self.cycle()
             except Exception:last={'status':'failed','reason':'publisher_cycle_failed'}
-            cycles+=1;write_json(self.root/'health.json',{'cycles':cycles,'last':last,'at':datetime.now(timezone.utc).isoformat()})
+            cycles+=1;write_json(self.root/'health.json',{'cycles':cycles,'last':last,
+                'at':datetime.now(timezone.utc).isoformat(),'pid':os.getpid(),
+                'effective_config':{'queue_poll_seconds':self.settings.poll_seconds,
+                                    'ip_check_interval_seconds':self.settings.ip_check_interval_seconds}})
             if max_cycles is not None and cycles>=max_cycles:break
             stop.wait(self.settings.poll_seconds)
         return {'status':'stopped','cycles':cycles,'last':last}
