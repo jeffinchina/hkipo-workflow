@@ -1,0 +1,182 @@
+"""Offline integration checks for prompt IP-whitelist recovery and delivery fencing."""
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from hkipo.delivery import Deliverer
+from hkipo.publisher import Publisher, PublisherSettings
+
+
+class PublisherIPWatchTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.research = self.root / 'research'
+        self.research.mkdir()
+        self.settings = PublisherSettings(
+            str(self.root / 'publisher'), str(self.root / 'state.db'),
+            str(self.research), '/never/read/private.json',
+            enable_deliveries=True, production_accepted=True)
+        self.watch = Mock()
+        self.watch.probe.return_value = {'status': 'idle', 'recovered_research_ids': []}
+        self.watch.recovery_candidates.return_value = []
+        self.watch.blocked.return_value = {'status': 'blocked', 'notification': {'status': 'confirmed'}}
+        self.sender = Mock()
+        self.sender.email.return_value = {'status': 'already_confirmed'}
+        self.sender.draft.return_value = {'status': 'confirmed'}
+        self.preparer = Mock(side_effect=self.prepare)
+        self.publisher = Publisher(self.settings, preparer=self.preparer,
+                                   deliverer=self.sender, ip_watch=self.watch)
+
+    def prepare(self, job, **kwargs):
+        return {'event_id': 'event-' + job.name, 'request_id': 'request-1'}
+
+    def add_job(self, number):
+        rid = f'{number:064x}'
+        job = self.research / rid
+        job.mkdir()
+        (job / 'status.json').write_text(json.dumps({
+            'status': 'ready_for_delivery', 'request_id': 'request-1'}))
+        payload = {'event': {'event_id': 'event-' + rid,
+                             'source_event_ids': ['source-' + rid]},
+                   'writer_result': {'request_id': 'request-1'}}
+        with self.publisher.store.connect() as db:
+            db.execute('INSERT INTO events VALUES(?,?,?,?)',
+                       ('source-' + rid, '{}', 0, str(number)))
+            db.execute('INSERT INTO jobs(event_id,status,updated_at) VALUES(?,?,?)',
+                       ('source-' + rid, 'ready_for_delivery', str(number)))
+            db.execute('INSERT INTO research_runs VALUES(?,?,?,?)',
+                       (rid, json.dumps(payload), 'ready_for_delivery', f'{number:03}'))
+        return rid
+
+    def defer(self, rid, reason, *, error='wechat_ip_whitelist_required', status='deferred'):
+        retry = time.time() + 1800
+        report = {'reason': reason, 'email': {'status': 'confirmed'},
+                  'draft': {'status': 'retryable', 'error': error}}
+        self.publisher._record(rid, status, report, retry)
+        return retry
+
+    @staticmethod
+    def ip_block():
+        return {'status': 'retryable', 'error': 'wechat_ip_whitelist_required',
+                'errcode': 40164, 'required_ips': ['203.0.113.7']}
+
+    def publication(self, rid):
+        with self.publisher.store.connect() as db:
+            return dict(db.execute('SELECT * FROM publication_runs WHERE research_id=?',
+                                   (rid,)).fetchone())
+
+    def test_structured_40164_registers_corresponding_publication(self):
+        rid = self.add_job(1)
+        self.sender.draft.return_value = self.ip_block()
+        result = self.publisher.cycle()
+        self.assertEqual(result['results'][0]['status'], 'deferred')
+        self.assertEqual(result['results'][0]['reason'], 'wechat_ip_whitelist_required')
+        args, kwargs = self.watch.blocked.call_args
+        self.assertEqual(list(args[0]), ['203.0.113.7'])
+        self.assertEqual(kwargs['research_id'], rid)
+        self.assertEqual(kwargs['event_id'], 'event-' + rid)
+        self.assertIn('ip_whitelist', result)
+
+    def test_recovery_bypasses_long_backoff_in_same_cycle_without_duplicate_article_email(self):
+        rid = self.add_job(1)
+        smtp = Mock(return_value={'smtp_accepted': True, 'message_id': '<article@example.invalid>'})
+        config = {'email': {'smtp_host': 'smtp.example.invalid', 'smtp_port': 465,
+                            'user': 'sender@example.invalid', 'password': 'offline-fixture',
+                            'recipients': ['author@example.invalid']}}
+        sender = Deliverer(self.publisher.store, config=config, smtp_sender=smtp)
+        sender.draft = Mock(side_effect=[self.ip_block(), {'status': 'confirmed'}])
+        self.publisher.deliverer = sender
+        frozen = {'event_id': 'event-' + rid, 'article': {'title': 'Offline fixture'},
+                  'text': 'Frozen article body', 'html': '<p>Frozen article body</p>',
+                  'files': {'article.docx': b'offline Word fixture'}}
+        with patch('hkipo.delivery.verify_release', return_value=frozen), \
+             patch('hkipo.delivery.personal_qr_source', return_value='unused-qr-fixture'):
+            first = self.publisher.cycle()
+            self.assertEqual(first['results'][0]['reason'], 'wechat_ip_whitelist_required')
+            with self.publisher.store.connect() as db:
+                db.execute('UPDATE publication_runs SET retry_at=? WHERE research_id=?',
+                           (time.time() + 1800, rid))
+            self.watch.probe.return_value = {'status': 'recovered',
+                                            'recovered_research_ids': [rid]}
+            recovered = self.publisher.cycle()
+        self.assertEqual(recovered['results'][0]['status'], 'delivered')
+        self.assertEqual(recovered['results'][0]['email']['status'], 'already_confirmed')
+        self.assertEqual(sender.draft.call_count, 2)
+        self.assertEqual(smtp.call_count, 1)
+        with self.publisher.store.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM deliveries WHERE channel='email' "
+                                        "AND status='confirmed'").fetchone()[0], 1)
+
+    def test_still_blocked_probe_does_not_retry_draft_before_backoff(self):
+        rid = self.add_job(1)
+        retry = self.defer(rid, 'wechat_ip_whitelist_required')
+        self.watch.probe.return_value = {'status': 'blocked', 'recovered_research_ids': []}
+        result = self.publisher.cycle()
+        self.assertEqual(result['results'], [])
+        self.assertEqual(self.publication(rid)['retry_at'], retry)
+        self.watch.probe.assert_called_once()
+        self.preparer.assert_not_called()
+        self.sender.email.assert_not_called()
+        self.sender.draft.assert_not_called()
+
+    def test_recovery_wakes_only_matching_deferred_ip_block_not_other_failures(self):
+        recoverable = self.add_job(1)
+        renderer = self.add_job(2)
+        uncertain = self.add_job(3)
+        self.defer(recoverable, 'wechat_ip_whitelist_required')
+        renderer_retry = self.defer(renderer, 'word_render_unavailable')
+        uncertain_retry = self.defer(uncertain, 'wechat_ip_whitelist_required', status='needs_attention')
+        self.watch.probe.return_value = {'status': 'recovered',
+                                        'recovered_research_ids': [recoverable, renderer, uncertain]}
+        result = self.publisher.cycle()
+        self.assertEqual([row['research_id'] for row in result['results']], [recoverable])
+        self.assertEqual(self.publication(renderer)['retry_at'], renderer_retry)
+        self.assertEqual(self.publication(uncertain)['retry_at'], uncertain_retry)
+        self.assertEqual(self.publication(uncertain)['status'], 'needs_attention')
+        self.assertEqual(self.sender.draft.call_count, 1)
+
+    def test_legacy_token_preflight_recovers_but_unrelated_generic_retry_stays_deferred(self):
+        legacy = self.add_job(1)
+        unrelated = self.add_job(2)
+        self.defer(legacy, 'delivery_preflight_retry', error='wechat_token_unavailable')
+        unrelated_retry = self.defer(unrelated, 'delivery_preflight_retry', error='smtp_delivery_not_started')
+        self.watch.probe.return_value = {'status': 'recovered',
+                                        'recovered_research_ids': [legacy, unrelated]}
+        result = self.publisher.cycle()
+        self.assertEqual([row['research_id'] for row in result['results']], [legacy])
+        self.assertEqual(self.publication(unrelated)['retry_at'], unrelated_retry)
+
+    def test_persisted_token_recovery_catches_up_after_controller_restart(self):
+        rid = self.add_job(1)
+        self.defer(rid, 'wechat_ip_whitelist_required')
+        self.watch.probe.return_value = {'status': 'idle', 'recovered_research_ids': []}
+        self.watch.recovery_candidates.return_value = [rid]
+        result = self.publisher.cycle()
+        self.assertEqual(result['results'][0]['research_id'], rid)
+        self.assertEqual(result['results'][0]['status'], 'delivered')
+        self.assertEqual(self.sender.draft.call_count, 1)
+
+    def test_disabled_delivery_prepares_without_probe_or_alert(self):
+        self.add_job(1)
+        self.settings.enable_deliveries = False
+        result = self.publisher.cycle()
+        self.assertEqual(result['results'][0]['status'], 'prepared')
+        self.watch.probe.assert_not_called()
+        self.watch.blocked.assert_not_called()
+        self.sender.email.assert_not_called()
+        self.sender.draft.assert_not_called()
+
+    def test_unaccepted_delivery_cannot_probe_or_send_ip_alert(self):
+        self.add_job(1)
+        self.settings.production_accepted = False
+        result = self.publisher.cycle()
+        self.assertEqual(result['reason'], 'real_delivery_acceptance_required')
+        self.watch.probe.assert_not_called()
+        self.watch.blocked.assert_not_called()
+        self.sender.email.assert_not_called()
+        self.sender.draft.assert_not_called()

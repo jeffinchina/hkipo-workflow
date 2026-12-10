@@ -6,6 +6,7 @@ must be reconciled; SMTP does not provide end-to-end exactly-once delivery.
 from email.message import EmailMessage
 from email.policy import SMTP
 import hashlib
+import ipaddress
 import json
 import mimetypes
 import os
@@ -24,6 +25,33 @@ DEFAULT_RECIPIENT=os.environ.get('HKIPO_RECIPIENT', '')
 
 class DeliveryError(RuntimeError):
     """Messages contain only safe codes, never transport exception bodies."""
+
+
+def _validated_ips(values):
+    """Keep only pure IP addresses; mapped IPv6 shares its IPv4 identity."""
+    result=[]
+    for value in values:
+        if not isinstance(value,str) or '%' in value or len(value)>128:continue
+        try:address=ipaddress.ip_address(value)
+        except ValueError:continue
+        canonical=str(address.ipv4_mapped or address) if isinstance(address,ipaddress.IPv6Address) else str(address)
+        if canonical not in result:result.append(canonical)
+    return tuple(result)
+
+
+class WeChatIPWhitelistError(DeliveryError):
+    """Structured whitelist rejection containing only validated addresses."""
+    errcode=40164
+
+    def __init__(self,required_ips=()):
+        super().__init__('wechat_ip_whitelist_required')
+        self.required_ips=_validated_ips((required_ips,) if isinstance(required_ips,str) else required_ips)
+
+
+def _whitelist_ips(message):
+    if not isinstance(message,str):return ()
+    candidates=re.findall(r'(?<![A-Za-z0-9_])ip(?:v[46])?(?:\s*[:=]\s*|\s+)(\S+)',message[:8192],re.IGNORECASE)
+    return _validated_ips(value.strip('[](),;') for value in candidates)
 
 
 class BeforeArticleDelivery(DeliveryError):
@@ -211,6 +239,8 @@ class WeChatClient:
         if not isinstance(result,dict):raise DeliveryError('wechat_invalid_response')
         code=result.get('errcode',0)
         if code not in (0,'0',None):
+            if code in (40164,'40164'):
+                raise WeChatIPWhitelistError(_whitelist_ips(result.get('errmsg'))) from None
             safe_code=str(code) if isinstance(code,(int,str)) and str(code).lstrip('-').isdigit() else 'unknown'
             raise DeliveryError('wechat_api_error_'+safe_code[:12])
         return result
@@ -354,6 +384,9 @@ class Deliverer:
         if prior:return prior
         try:
             token=self.wechat.token(cfg)
+        except WeChatIPWhitelistError as error:
+            result=self._retry_unsent(key,'wechat_ip_whitelist_required')
+            return {**result,'errcode':error.errcode,'required_ips':list(error.required_ips)}
         except Exception:
             return self._retry_unsent(key,'wechat_token_unavailable')
         try:

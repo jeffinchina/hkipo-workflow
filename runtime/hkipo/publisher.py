@@ -14,6 +14,7 @@ from .quota import QuotaDeferred,QuotaUnavailable,quota_deferral
 from .release_worker import prepare_release,RenderUnavailable,WordLayoutRejected
 from .service import singleton_lock,write_json
 from .store import StateStore
+from .wechat_ip_watch import WeChatIPWatch
 
 
 @dataclass
@@ -40,11 +41,12 @@ class PublisherSettings:
 
 
 class Publisher:
-    def __init__(self,settings,*,preparer=None,deliverer=None):
+    def __init__(self,settings,*,preparer=None,deliverer=None,ip_watch=None):
         self.settings=settings;self.root=Path(settings.data_dir).resolve()
         self.root.mkdir(parents=True,exist_ok=True,mode=0o700)
         self.store=StateStore(settings.state_db)
         self.preparer=preparer or prepare_release;self.deliverer=deliverer
+        self.ip_watch=ip_watch
         self.offer_covers=OfferDraftCovers(self.store,settings.offer_cover_paths) if settings.offer_cover_paths else None
         with self.store.connect() as c:
             c.execute('BEGIN IMMEDIATE');self.store._worker_schema(c)
@@ -73,12 +75,55 @@ class Publisher:
             # old release or a downloaded PDF never makes it publishable.
             return any(c.execute("SELECT 1 FROM events e JOIN jobs j USING(event_id) WHERE e.event_id=? AND e.baseline=0 AND j.status='ready_for_delivery'",(i,)).fetchone() for i in ids)
 
+    def _ip_monitor(self):
+        if self.ip_watch is None:
+            cfg=self.settings
+            self.ip_watch=WeChatIPWatch(self.store,cfg.private_config,
+                authorized=cfg.enable_deliveries and (cfg.production_accepted or cfg.acceptance_mode),
+                monitor_idle=True)
+        return self.ip_watch
+
+    def _resume_verified_ip_jobs(self, research_ids):
+        """A successful token probe may shorten only a known IP preflight wait."""
+        if not isinstance(research_ids,(list,tuple,set)):
+            return []
+        resumed=[]
+        with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            for rid in sorted(set(value for value in research_ids
+                                  if isinstance(value,str) and re.fullmatch(r'[0-9a-f]{64}',value))):
+                row=db.execute("SELECT report FROM publication_runs WHERE research_id=? AND status='deferred'",(rid,)).fetchone()
+                if row is None:continue
+                report=json.loads(row['report']);reason=report.get('reason')
+                legacy=(reason=='delivery_preflight_retry' and
+                        report.get('draft',{}).get('error') in {'wechat_token_unavailable','wechat_ip_whitelist_required'})
+                if reason!='wechat_ip_whitelist_required' and not legacy:continue
+                db.execute("UPDATE publication_runs SET retry_at=NULL WHERE research_id=? AND status='deferred'",(rid,))
+                resumed.append(rid)
+        return resumed
+
     def cycle(self):
         with singleton_lock(self.root/'.publisher.lock') as acquired:
             if not acquired:return {'status':'busy','results':[]}
             cfg=self.settings
             if cfg.enable_deliveries and not (cfg.production_accepted or cfg.acceptance_mode):
                 return {'status':'blocked','reason':'real_delivery_acceptance_required','results':[]}
+            ip_state={'status':'disabled'}
+            if cfg.enable_deliveries:
+                try:
+                    monitor=self._ip_monitor()
+                    ip_state=monitor.probe()
+                    candidates=ip_state.get('recovered_research_ids',[])
+                    catch_up=getattr(monitor,'recovery_candidates',None)
+                    if callable(catch_up):
+                        persisted=catch_up()
+                        if isinstance(persisted,(list,tuple,set)):
+                            candidates=list(candidates)+list(persisted)
+                    ip_state['resumed_research_ids']=self._resume_verified_ip_jobs(candidates)
+                except Exception as exc:
+                    # Keep delivery working if monitoring configuration is broken;
+                    # report the bounded class without credentials or HTTP text.
+                    ip_state={'status':'monitor_failed','error_class':type(exc).__name__}
             with self.store.connect() as c:
                 rows=c.execute("SELECT r.*,p.report AS previous_report FROM research_runs r LEFT JOIN publication_runs p USING(research_id) WHERE r.status='ready_for_delivery' AND (p.status IS NULL OR (p.status='deferred' AND (p.retry_at IS NULL OR p.retry_at<=?)) OR (p.status='prepared' AND ?)) ORDER BY r.updated_at LIMIT ?",(datetime.now(timezone.utc).timestamp(),cfg.enable_deliveries,cfg.max_jobs)).fetchall()
             results=[]
@@ -120,10 +165,18 @@ class Publisher:
                         draft={'status':'retryable','error':code} if code.startswith('offer_cover_') else {'status':'blocked','error':'draft_preparation_failed'}
                     confirmed={'confirmed','already_confirmed'}
                     report={'email':email,'draft':draft,'release_path':str(job/'release.json')}
+                    if draft.get('error')=='wechat_ip_whitelist_required' and draft.get('errcode')==40164:
+                        try:
+                            alert=self._ip_monitor().blocked(draft.get('required_ips',[]),
+                                research_id=rid,event_id=payload['event']['event_id'])
+                        except Exception as exc:
+                            alert={'status':'monitor_failed','error_class':type(exc).__name__}
+                        report['ip_whitelist']=alert
+                        ip_state.setdefault('blocked',[]).append(alert)
                     outcomes={email.get('status'),draft.get('status')}
                     if 'retryable' in outcomes:
                         draft_reason=draft.get('error','')
-                        reason=draft_reason if draft_reason.startswith('offer_cover_') else 'delivery_preflight_retry'
+                        reason=draft_reason if (draft_reason.startswith('offer_cover_') or draft_reason=='wechat_ip_whitelist_required') else 'delivery_preflight_retry'
                         results.append(self._retry(row,reason,report))
                     else:
                         results.append(self._record(rid,'delivered' if outcomes<=confirmed else 'needs_attention',report))
@@ -146,8 +199,12 @@ class Publisher:
                     for r in c.execute("SELECT research_id,status FROM publication_runs WHERE status IN ('blocked','needs_attention')")]
                 recovery=[{'research_id':r['research_id'],'reason':json.loads(r['report']).get('reason'),'retry_at':r['retry_at']}
                     for r in c.execute("SELECT research_id,report,retry_at FROM publication_runs WHERE status='deferred' ORDER BY retry_at")]
-            return {'status':'needs_attention' if attention else ('recovering' if recovery else 'ok'),'ok':not attention,
-                    'delivery_enabled':cfg.enable_deliveries,'attention':attention,'recovery':recovery,'results':results}
+            ip_unhealthy=(ip_state.get('status') not in {'idle','healthy','recovered','disabled'} or
+                          any(item.get('status')=='blocked' for item in ip_state.get('blocked',[])))
+            return {'status':'needs_attention' if attention else ('recovering' if recovery or ip_unhealthy else 'ok'),
+                    'ok':not attention and not ip_unhealthy,
+                    'delivery_enabled':cfg.enable_deliveries,'attention':attention,'recovery':recovery,
+                    'ip_whitelist':ip_state,'results':results}
 
     def run_loop(self,stop,max_cycles=None):
         cycles=0;last=None
