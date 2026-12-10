@@ -14,7 +14,7 @@ JSON bundle包含契约规定的event_id、kind、sources_seen、facts、calcula
 
 来源附录单独输出，包含字段→页码/短引/计算与缺口，不粘进公众号正文。另进程审核输出REVIEW_SCHEMA，从完整原文重新核查，不读取作者自评通过结论。冻结bundle及其hash后生成Word、邮件、公众号富文本；三份须同源，改一处须重冻结并重新审核。skill本身不发送。外部执行器负责附件完整、渠道授权、幂等键和回执；文件存在、WPS打开成功或命令返回不等于发送/云同步成功。
 
-机器计算单位使用严格协议：同单位同币种除法输出 `""`、`ratio`、`倍`、`概率` 为原始比值（概率为 fraction），输出 `%` 时结果乘100；同口径由独立审阅确认。股价乘每手股数只允许两个输入 `per_share`（非空币种）×`shares_per_lot`（空币种）→`per_lot`（原币种），可交换输入次序；不要使用自由文本单位推断。其它多维乘法仍拒绝。舍入结果的 basis 必须有 `round_half_up:N`（如 `round_half_up:7`）；正文百分数可自然显示，不必展示机器值全部精度。
+机器计算单位使用严格协议：同单位同币种除法输出 `""`、`ratio`、`倍`、`概率` 为原始比值（概率为 fraction），输出 `%` 时结果乘100；同口径由独立审阅确认。股价乘每手股数只允许两个输入 `per_share`（非空币种）×`shares_per_lot`（空币种）→`per_lot`（原币种）；股价乘总股数另允许两个输入 `per_share`（非空币种）×`shares`（空币种）→`amount`（原币种）。这两对输入均可交换次序；总股数及是否剔除库存股须有正式来源，时点和口径由独立审阅确认。不要使用自由文本单位推断，其它多维乘法仍拒绝。舍入结果的 basis 必须有 `round_half_up:N`（如 `round_half_up:7`）；正文百分数可自然显示，不必展示机器值全部精度。
 
 任务参数、历史回放范围和实际阅读过程不是PDF事实，走 gaps / sources_seen / author_inputs_used 或 disclaimer，不可放入 `status=supported, evidence=[]` 的 facts。author_inputs_used 仍须是明确作者输入；原文事实始终需要引用，来源审计与任务元数据没有无证据 supported 豁免。
 

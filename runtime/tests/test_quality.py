@@ -276,6 +276,27 @@ class QualityTests(unittest.TestCase):
         calc['unit'] = 'per_lot'; calc['input_fact_ids'].append('b')
         self.assertFalse(self.report()['pass'])
 
+    def test_canonical_price_times_total_shares_strict_pair_and_currency(self):
+        self.add_calculation(op='multiply', result='5272', unit='amount', currency='HKD')
+        price, shares = self.bundle['facts'][-2:]
+        price.update(value='26.36', unit='per_share', currency='HKD')
+        shares.update(value='200', unit='shares', currency='')
+        calc = self.bundle['calculations'][0]
+        for order in [['a', 'b'], ['b', 'a']]:
+            calc['input_fact_ids'] = order
+            self.assertTrue(self.report()['pass'], self.report()['blocking'])
+        for changes in [{'unit': 'per_lot'}, {'unit': '元'}, {'currency': 'CNY'}, {'currency': ''}]:
+            original = calc.copy(); calc.update(changes)
+            self.assertFalse(self.report()['pass']); calc.update(original)
+        for changes in [{'unit': '股'}, {'unit': 'shares_per_lot'}, {'unit': 'shares_ex_treasury'},
+                        {'currency': 'HKD'}, {'currency': 'CNY'}]:
+            original = shares.copy(); shares.update(changes)
+            self.assertFalse(self.report()['pass']); shares.update(original)
+        price['currency'] = ''
+        self.assertFalse(self.report()['pass'])
+        price['currency'] = 'HKD'; calc['input_fact_ids'].append('b')
+        self.assertFalse(self.report()['pass'])
+
     def test_replay_and_reading_metadata_supported_without_evidence_still_fail(self):
         for fid, key, value, items in [
                 ('f33', 'reviewed_documents', '', ['已阅读全部逐页原文']),

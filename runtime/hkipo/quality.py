@@ -123,11 +123,14 @@ def _calculate(calc, facts):
             raise ValueError('unsupported divide unit relationship')
     if op == 'multiply':
         dimensional = [r for r in rows if r['unit'] or r['currency']]
-        # Only this explicit canonical pair cancels shares into a per-lot amount.
+        # These explicit canonical pairs cancel shares into an amount.
         per_share = [r for r in rows if r['unit'] == 'per_share' and r['currency']]
         shares_per_lot = [r for r in rows if r['unit'] == 'shares_per_lot' and not r['currency']]
+        shares = [r for r in rows if r['unit'] == 'shares' and not r['currency']]
         if len(rows) == 2 and len(per_share) == len(shares_per_lot) == 1:
             expected = {'unit': 'per_lot', 'currency': per_share[0]['currency']}
+        elif len(rows) == 2 and len(per_share) == len(shares) == 1:
+            expected = {'unit': 'amount', 'currency': per_share[0]['currency']}
         else:
             if len(dimensional) > 1:
                 raise ValueError('multiplication of multiple dimensional inputs unsupported')

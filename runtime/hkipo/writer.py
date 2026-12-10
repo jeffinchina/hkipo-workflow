@@ -86,6 +86,8 @@ subscription_period的items可选记录close_date=YYYY-MM-DD、pricing_date=YYYY
 输出%时value明确乘100；如3/4可写概率0.75或% 75，不能混用100倍。分子分母同口径仍须独立审阅。
 股价×每手股数只接受两个输入的canonical单位：per_share（currency如HKD非空）×shares_per_lot
 （currency为空）→per_lot（保留股价currency），次序可交换。禁止自由文本单位推断或其它多维乘法。
+股价×总股数另允许且仅允许两个输入：per_share（非空currency）×shares（空currency）→amount
+（保留股价currency），次序可交换；总股数及是否剔除库存股须有正式来源，时点和口径由独立审核确认。
 股数shares÷每手股数shares_per_lot→lots（币种均空）。显式汇率CNY_per_HKD表示每港元人民币，
 人民币金额（unit=元或amount或million或billion、currency=CNY）÷该汇率→同unit的HKD金额；
 仅允许原文有据的明确币种方向与同数量级换算，不能猜汇率。派生值优先引用calculation ID，避免伪装成原文数字。

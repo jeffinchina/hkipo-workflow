@@ -74,4 +74,4 @@ StateStore.defer_research_claim在同一BEGIN IMMEDIATE事务内，用claim_toke
 
 缓存比较排除下载时间等易变审计字段，仍绑定官方PDF和原生逐页文字hash、规范、事件/发行期、模型及作者输入；新增可信图审证据触发重验，不丢弃同一正式原文的已有稿件。原始input-manifest及逐轮结果保留。
 
-机器运算增加严格shares / shares_per_lot → lots，以及BASE货币金额 / BASE_per_QUOTE → 同数量级QUOTE金额。依赖计算先逐层复算，允许无环计算ID引用，拒绝环、深度超限、未知/不受支持输入、错币种方向、错单位或错结果；独立审核覆盖所有上游节点和原始事实。不从自由文本猜换算。
+机器运算增加严格shares / shares_per_lot → lots，以及BASE货币金额 / BASE_per_QUOTE → 同数量级QUOTE金额。股价与总股数仅允许per_share（非空币种）×shares（空币种）→amount（原币种），两输入可交换；保留per_share×shares_per_lot→per_lot，其它多维乘法仍拒绝。总股数、库存股处理及报价时点须独立核实，运算通过不等于估值口径通过。依赖计算先逐层复算，允许无环计算ID引用，拒绝环、深度超限、未知/不受支持输入、错币种方向、错单位或错结果；独立审核覆盖所有上游节点和原始事实。不从自由文本猜换算。
