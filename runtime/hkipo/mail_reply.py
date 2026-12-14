@@ -209,21 +209,30 @@ def _parse_reply(msg, event_id):
         return title, body, _image_attachments(msg)
     from .mail_images import grey_images
     title, body, expected = _grey_submission(_author_text(msg, grey=True))
-    images = grey_images(msg)
     # Some clients synthesize a separate plain-text placeholder for a CID.
     # Never include a filename, or mistake an unresolved placeholder for prose.
     placeholder = re.compile(r'\s*\[image:\s*[^]\n]+\]\s*', re.I)
     lines = body.split('\n')
     markers = [i for i, line in enumerate(lines) if placeholder.fullmatch(line)]
     if markers:
-        if len(markers) > len(images):
-            raise ValueError('missing_inline_image')
         body = '\n'.join(line for i, line in enumerate(lines) if i not in markers).strip('\n')
         if not body.strip():
             raise ValueError('empty_body')
+    images = grey_images(msg, author_body=body)
+    if len(markers) > len(images):
+        raise ValueError('missing_inline_image')
     if expected is not None and expected != len(images):
         raise ValueError('image_count_mismatch')
     return title, body, images
+
+
+def _submission_hash(title, body, attachments):
+    # Keep old fingerprints for text and unpositioned images. Moving a picture
+    # between paragraphs is an edit, even if its bytes and the text are unchanged.
+    parts = [item['sha256'] + (':' + str(item['after_paragraph']) if 'after_paragraph' in item else '')
+             for item in attachments]
+    value = title + '\0' + body + ('\0' + ','.join(parts) if parts else '')
+    return hashlib.sha256(value.encode()).hexdigest()
 
 
 def _arrived_out_of_order(msg, latest):
@@ -321,7 +330,7 @@ class MailReplyStore:
                     status='superseded'
                     raise ValueError('older_author_version')
                 title,body,attachments=_parse_reply(msg,eid)
-                content_hash=hashlib.sha256((title+'\0'+body+('\0'+','.join(i['sha256'] for i in attachments) if attachments else '')).encode()).hexdigest()
+                content_hash=_submission_hash(title,body,attachments)
                 if attachments:
                     root=Path(self.dbpath).parent/'reply-originals'/digest
                     root.mkdir(parents=True,exist_ok=True,mode=0o700);os.chmod(root,0o700)
@@ -375,7 +384,7 @@ class MailReplyStore:
                     (row['event_id'],raw_hash)).fetchone():
                 raise ValueError('Newer author version already accepted')
             title, body, attachments = _parse_reply(msg, row['event_id'])
-            content_hash = hashlib.sha256((title+'\0'+body+('\0'+','.join(i['sha256'] for i in attachments) if attachments else '')).encode()).hexdigest()
+            content_hash = _submission_hash(title,body,attachments)
             if attachments:
                 root = Path(self.dbpath).parent/'reply-originals'/raw_hash
                 root.mkdir(parents=True, exist_ok=True, mode=0o700); os.chmod(root, 0o700)

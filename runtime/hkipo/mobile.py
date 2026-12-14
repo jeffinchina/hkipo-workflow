@@ -146,9 +146,8 @@ class MobileWorkflow:
 
     def preview(self,row,directory):
         event=self._reply_event(row)
-        # Split at author paragraph boundaries only; single newlines stay in the
-        # same paragraph. This permits exact trailing fixed-footer de-duplication
-        # without altering the persisted author original.
+        # In short grey-market notes each nonempty line is its own paragraph.
+        # Keep the original bytes in author.txt and the existing layout elsewhere.
         from .render import CTA,RISK
         prose=row['body']
         # Remove only a trailing exact canonical footer supplied by the author;
@@ -162,18 +161,29 @@ class MobileWorkflow:
             if re.fullmatch(r'[一二三四五]、(?:基本情况|财务情况|发行情况|估值分析|最后总结)|(?:营收|净利润|净亏损|现金流)(?:[（(][^（）()]+[）)])?',text):return 'heading'
             if re.match(r'^(?:申购时间|发行价格|每手股数|入场费|发行数量|市值|绿鞋|发行方案|保荐人|基石)：',text):return 'field'
             return 'author'
+        grey=event.get('notification_kind')=='grey_analysis'
+        paragraphs=([line for line in prose.split('\n') if line.strip()] if grey else prose.split('\n\n'))
         article={'title':row['title'],'blocks':[{'role':role_for(part),'text':part,'fact_ids':[]}
-                 for part in prose.split('\n\n')]}
+                 for part in paragraphs]}
         body=article_html(article)
-        # Tables sit immediately after the author's body, before the fixed footer.
-        alt='作者配图' if event.get('notification_kind')=='grey_analysis' else '甲乙组原始分配图'
-        tables=''.join('<p style="margin:0 0 16px"><img alt="'+alt+'" src="hkipo-image:'+str(i)+'" style="width:100%;height:auto"/></p>' for i in range(len(event['images'])))
         # The canonical appended CTA is last; an author may quote the same words
         # earlier and that quote must not move tables into their paragraph.
         marker=(body.index('data-branding="article-cta"') if 'data-branding="article-cta"' in body
                 else body.rindex(html.escape(CTA)))
         paragraph=body.rfind('<p ',0,marker)
-        body=body[:paragraph]+tables+body[paragraph:]
+        alt='作者配图' if grey else '甲乙组原始分配图'
+        boundaries=[m.start() for m in re.finditer('<p ',body[:paragraph])] if grey else []
+        inserts={}
+        for i,item in enumerate(event['images']):
+            position=item.get('after_paragraph')
+            offset=paragraph
+            if (grey and len(boundaries)==len(paragraphs) and type(position) is int
+                    and 0<=position<len(boundaries)):
+                offset=boundaries[position]
+            tag=f'<p style="margin:0 0 16px"><img alt="{alt}" src="hkipo-image:{i}" style="width:100%;height:auto"/></p>'
+            inserts.setdefault(offset,[]).append(tag)
+        for offset in sorted(inserts,reverse=True):
+            body=body[:offset]+''.join(inserts[offset])+body[offset:]
         root=Path(directory);root.mkdir(parents=True,exist_ok=True)
         (root/'article.html').write_text(body,encoding='utf-8')
         (root/'author.txt').write_text(row['body'],encoding='utf-8')

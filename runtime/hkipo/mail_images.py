@@ -20,13 +20,36 @@ _FORMATS = {'image/png': 'PNG', 'image/jpeg': 'JPEG'}
 _FILE = re.compile(r'\.(?:jpe?g|png|heic|heif|gif|webp|bmp|tiff?|avif|svg)$', re.I)
 _TAIL = re.compile(
     r'【正文结束】|^[^\S\n]*(?:'
-    r'-{2,}\s*(?:原始邮件|原始郵件|原邮件|Original Message|Forwarded message)|'
+    r'-{2,}\s*(?:原始邮件|原始郵件|原邮件|转发邮件|轉寄郵件|Original Message|Forwarded message)|'
     r'(?:发自我的|發自我的|Sent from my)\s*(?:iPhone|iPad)|'
-    r'在[^\n]*写道[:：]|On [^\n]*wrote:|(?:发件人|寄件者|From)[:：]|'
+    r'\S[^\n]*(?:写道|寫道)[ \t]*[:：]|On [^\n]*wrote:|(?:发件人|寄件者|From)[:：]|'
     r'--[ \t\r]*$|>)', re.M | re.I)
 _HISTORY = {'qqmailsignature', 'original-content', 'xm_mail_oringinal_describe',
             'gmail_quote', 'gmail_signature', 'gmail_attr', 'mail-footer',
             'divrplyfwdmsg', 'moz-cite-prefix', 'moz-signature', 'applemailsignature'}
+
+
+def _paragraph_boundaries(visible, author_body):
+    """Map whitespace-free HTML character offsets to exact author line ends."""
+    lines = [''.join(s.split()) for s in visible.splitlines() if s.strip()]
+    body = [''.join(s.split()) for s in author_body.splitlines() if s.strip()]
+    # Skip only known reply controls. Never match a substring in a longer
+    # message or choose an occurrence of a repeated sentence by searching.
+    start = 0
+    if lines and re.fullmatch(r'标题[:：].+', lines[0]):
+        start = 1
+        if start < len(lines) and re.fullmatch(r'配图[:：][0-4]张?', lines[start]):
+            start += 1
+        if start < len(lines) and re.fullmatch(r'正文[:：]', lines[start]):
+            start += 1
+    if not body or ''.join(lines[start:]) != ''.join(body):
+        return {}
+    offset = sum(map(len, lines[:start]))
+    boundaries = {offset: 0}
+    for i, paragraph in enumerate(body, 1):
+        offset += len(paragraph)
+        boundaries[offset] = i
+    return boundaries
 
 
 class _BodyImages(HTMLParser):
@@ -63,15 +86,23 @@ class _BodyImages(HTMLParser):
         if tag in ('div', 'p', 'li', 'tr'):
             self.handle_data('\n')
 
-    def split(self):
-        tail = _TAIL.search(''.join(self.text))
+    def split(self, author_body):
+        visible = ''.join(self.text)
+        tail = _TAIL.search(visible)
+        boundaries = {}
+        if author_body and self.images:
+            boundaries = _paragraph_boundaries(visible[:tail.start()] if tail else visible, author_body)
         current, excluded = [], set()
+        consumed = last = 0
         for offset, hidden, src in self.images:
             if hidden or (tail and offset > tail.start()):
                 if src[:4].lower() == 'cid:' and _cid(src):
                     excluded.add(_cid(src))
             else:
-                current.append(src)
+                if boundaries:
+                    consumed += len(''.join(visible[last:offset].split()))
+                    last = offset
+                current.append((src, boundaries.get(consumed)))
         return current, excluded
 
 
@@ -143,9 +174,11 @@ def _image_type(part):
     return mime
 
 
-def grey_images(msg, *, validate=True):
+def grey_images(msg, *, validate=True, author_body=None):
     """Return the author's new images. Only validated output can enter a draft.
 
+    An inline image gets after_paragraph only at an exact boundary of the
+    supplied author body. Unplaced images keep the default end-of-body layout.
     In evidence mode, keep the full HTML and potential image bytes, including
     bad and unreferenced parts. Do not use this as a substitute for checking the
     complete MIME and sender/thread identity.
@@ -170,7 +203,7 @@ def grey_images(msg, *, validate=True):
             parser.close()
         except (AssertionError, ValueError, LookupError, UnicodeError):
             raise ValueError('ambiguous_body_parts') from None
-    sources, excluded = parser.split()
+    sources, excluded = parser.split(author_body)
     by_id = {}
     for part in parts:
         cid = str(part.get('Content-ID', '')).strip().strip('<>')
@@ -181,7 +214,7 @@ def grey_images(msg, *, validate=True):
 
     images, used, seen = [], set(), set()
 
-    def append(mime, data):
+    def append(mime, data, after_paragraph):
         entry = _record(mime, data)
         key = (mime, entry['sha256'])
         if key in seen:
@@ -189,28 +222,30 @@ def grey_images(msg, *, validate=True):
         if len(images) == 4:
             raise ValueError('too_many_images')
         _checked(mime, data)
+        if after_paragraph is not None:
+            entry['after_paragraph'] = after_paragraph
         seen.add(key)
         images.append(entry)
 
-    def add_part(part):
+    def add_part(part, after_paragraph=None):
         if part in used:
             return
         used.add(part)
         data = part.get_payload(decode=True) or b''
         if part.defects:
             raise ValueError('invalid_image_format')
-        append(_image_type(part), data)
+        append(_image_type(part), data, after_paragraph)
 
-    for src in sources:
+    for src, after_paragraph in sources:
         if src[:4].lower() == 'cid:':
             cid = _cid(src)
             if cid in excluded:
                 raise ValueError('ambiguous_inline_image')
             if cid not in by_id:
                 raise ValueError('missing_inline_image')
-            add_part(by_id[cid])
+            add_part(by_id[cid], after_paragraph)
         elif src[:5].lower() == 'data:':
-            append(*_data_image(src))
+            append(*_data_image(src), after_paragraph)
         else:
             raise ValueError('unsupported_inline_source')
     for part in parts:

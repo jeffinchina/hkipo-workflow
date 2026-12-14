@@ -123,6 +123,36 @@ class GreyReplies(unittest.TestCase):
             self.assertEqual(self.ingest(self.mail('标题：测试\n'+body,n))['status'],'needs_clarification')
         self.assertFalse(self.store.pending())
 
+    def test_one_line_per_paragraph_and_moving_only_the_image_is_an_edit(self):
+        raw_body='第一只\n第二只\n\n第三只'
+        for number,after in enumerate((1,2),1):
+            html=['<p>标题：随笔</p>','<p>第一只</p>','<p>第二只</p>','<p>第三只</p>']
+            html.insert(1+after,'<img src="cid:diagram">')
+            msg=self.mail('标题：随笔\n'+raw_body,number,html=''.join(html))
+            msg.get_payload()[1].add_related(PNG,maintype='image',subtype='png',cid='<diagram>')
+            row=self.ingest(msg)
+            self.assertEqual((row['version'],row['status']),(number,'pending'))
+            self.assertEqual(json.loads(row['attachments_json'])[0]['after_paragraph'],after)
+            dest=self.root/str(number)
+            self.flow.preview(row,dest)
+            self.assertEqual((dest/'author.txt').read_text(),raw_body)
+            rendered=(dest/'article.html').read_text()
+            self.assertEqual(rendered.count('hkipo-image:0'),1)
+            self.assertNotIn('<br/>',rendered)
+            seq=['第一只','第二只','第三只','data-branding="article-cta"']
+            seq.insert(after,'hkipo-image:0')
+            indices=[rendered.index(word) for word in seq]
+            self.assertEqual(indices,sorted(indices))
+
+    def test_unpositioned_attachment_follows_all_text(self):
+        msg=self.mail('标题：短评\n第一段\n第二段')
+        msg.add_attachment(JPEG, maintype='image',subtype='jpeg',filename='photo.jpg')
+        row=self.ingest(msg)
+        self.flow.preview(row,self.root/'preview')
+        rendered=(self.root/'preview'/'article.html').read_text()
+        self.assertLess(rendered.index('第二段'),rendered.index('hkipo-image:0'))
+        self.assertLess(rendered.index('hkipo-image:0'),rendered.index('data-branding="article-cta"'))
+
     def test_cid_to_preview_to_draft_and_same_thread_update(self):
         msg = self.mail('标题：日记\n配图：1\n我的原话\n[image: a.png]',
                         html='<p>标题：日记</p><p>配图：1</p><p>我的原话</p><img src="cid:new">'

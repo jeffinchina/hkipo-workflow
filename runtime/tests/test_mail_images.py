@@ -40,12 +40,48 @@ def related(msg, cid, data=PNG, subtype='png', disposition=None):
         del root.get_payload()[-1]['Content-Disposition']
 
 
-def parse(msg):
+def parse(msg, **kwargs):
     raw = msg.as_bytes(policy=policy.SMTP)
-    return grey_images(BytesParser(policy=policy.default).parsebytes(raw))
+    return grey_images(BytesParser(policy=policy.default).parsebytes(raw), **kwargs)
 
 
 class GreyImageTests(unittest.TestCase):
+    def test_placement_before_between_after_and_file_fallback(self):
+        body = '第一段\n\n 第二段 \n'
+        msg = EmailMessage()
+        msg.set_content('标题：示例\n配图：4\n正文：\n' + body + '【正文结束】')
+        msg.add_alternative(
+            '<div>标题：示例</div><div>配图：4 张</div><div>正文：</div>'
+            '<img src="cid:a"><div>第&nbsp;一<span>段</span></div>'
+            '<div><img src="cid:b"></div><br>第二段<img src="cid:c">'
+            '<p>【正文结束】</p><img src="cid:old">', subtype='html')
+        for cid in ('old', 'c', 'a', 'b'):
+            related(msg, cid, picture(ord(cid[0])))
+        msg.add_attachment(JPEG, maintype='image', subtype='jpeg', filename='file.jpg')
+        images = parse(msg, author_body=body)
+        self.assertEqual([im.get('after_paragraph') for im in images], [0, 1, 2, None])
+        self.assertEqual([im['data'] for im in images], [picture(ord(c)) for c in 'abc'] + [JPEG])
+        self.assertNotIn('after_paragraph', images[-1])
+        self.assertTrue(all('after_paragraph' not in im for im in parse(msg)))
+
+    def test_no_placement_on_text_mismatch_or_inside_a_line(self):
+        msg = reply('<img src="cid:one"><div>第二段</div>')
+        related(msg, 'one')
+        for body in ('这是我写的正文。第二段', '这是我写的正文。\n修改', '第二段', ''):
+            with self.subTest(body=body):
+                self.assertNotIn('after_paragraph', parse(msg, author_body=body)[0])
+        self.assertEqual(parse(msg, author_body='这是我写的正文。\n第二段')[0]['after_paragraph'], 1)
+
+    def test_position_with_repeated_lines_duplicate_data_and_discarded_history(self):
+        msg = EmailMessage()
+        uri = 'data:image/png;base64,' + base64.b64encode(PNG).decode()
+        msg.set_content(
+            f'<p>标题：示例</p>重复<br>重复<img src="{uri}"><br>重复<img src="{uri}">'
+            f'<div id="QQMailSignature">签名</div><div id="original-content">旧信</div>',
+            subtype='html')
+        images = parse(msg, author_body='重复\n重复\n重复')
+        self.assertEqual([im['after_paragraph'] for im in images], [2])
+
     def test_inline_author_order_and_deduplication(self):
         msg = reply('<img src="CID:b%40example.test"><img src="cid:a"><img src="cid:a">')
         related(msg, 'a')
@@ -89,6 +125,8 @@ class GreyImageTests(unittest.TestCase):
             ('<div>發自我的 iPad</div>', ''),
             ('<div>------------------ 原始邮件 ------------------</div>', ''),
             ('<br>------ Original Message ------<br>', ''),
+            ('<br>---------- 转发邮件 ----------<br>', ''),
+            ('<p>某人 于 周一 写道：</p>', ''),
             ('<p>On Monday, someone wrote:</p>', ''),
         ]:
             with self.subTest(start=start):
