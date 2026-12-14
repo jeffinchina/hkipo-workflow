@@ -8,6 +8,7 @@ from .delivery import BeforeArticleDelivery, email_recipients
 
 
 _INPUT = {
+    'invalid_cover_choice': '请在标题下、正文前只写一行“封面：惊讶”或“封面：流泪”，也可省略让系统自动选择。',
     'missing_explicit_title': '没有识别到标题。',
     'missing_body_marker': '没有识别到正文起始位置。',
     'missing_end_marker': '完整模板缺少【正文结束】。',

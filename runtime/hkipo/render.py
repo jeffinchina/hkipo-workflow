@@ -67,7 +67,7 @@ def article_text(article, footer=True):
     return legacy_article_text({**article, "blocks": footer_blocks(article)}) if footer else legacy_article_text(article)
 
 
-def article_html(article, footer=True, qr_ratio=None, profile=None):
+def article_html(article, footer=True, qr_ratio=None, profile=None, *, grey_note=False):
     profile = validate_style(defaults()['style'] if profile is None else profile)
     parts = []
     in_list=False
@@ -81,6 +81,8 @@ def article_html(article, footer=True, qr_ratio=None, profile=None):
         if listed:text=re.sub(r'^\s*\d+\s*[、.．)）]\s*','',text)
         spacing=profile['heading_space_px'] if role=='heading' else profile['paragraph_space_px']
         style = f"font-size:{profile['font_size_px']:g}px;line-height:{profile['line_height_px']:g}px;margin:0 0 {spacing:g}px;text-align:{profile['text_align']};white-space:normal;word-break:break-word;"
+        if grey_note and parts and role in ("author", "cta"):
+            style = style.replace("margin:0 0 ", "margin:16px 0 ")
         if role == "heading":
             style += f"color:{css_color(profile['heading_color'])};font-weight:{profile['heading_font_weight']};"
         elif role == "disclaimer":

@@ -12,6 +12,7 @@ from hkipo.mail_transport import IntakeError
 from hkipo.mobile import MobileWorkflow
 from hkipo.mobile_service import MobileService, MobileSettings
 from test_mobile import FakeWeChat
+from test_grey_covers import covers
 
 
 class GreyIssueTests(unittest.TestCase):
@@ -69,7 +70,7 @@ class GreyIssueTests(unittest.TestCase):
             return {'status': layout, 'approval': dict(manifest, confirmed=True)}
 
         cfg = MobileSettings(str(self.root), str(self.cfg), str(self.profile),
-                             **{'enable_deliveries': True, 'thumb_media_id': 'cover', **settings})
+                             **{'enable_deliveries': True, 'thumb_media_id': 'cover', 'grey_covers': covers(), **settings})
         return MobileService(cfg, poller=poll, flow_factory=self.factory, layout_checker=check).cycle()
 
     def test_input_problem_only_once_to_author_no_root_or_loop(self):
@@ -171,7 +172,7 @@ class GreyIssueTests(unittest.TestCase):
         self.cycle(one, two, max_drafts=1)
         self.assertEqual(len(self.sent), 1)
         self.assertIn('公众号草稿已更新', str(self.sent[0][0]['Subject']))
-        self.cycle(thumb_media_id=None)
+        self.cycle(grey_covers={})
         self.assertEqual(len(self.sent), 2)
         self.assertIn('封面', self.sent[1][0].get_content())
 

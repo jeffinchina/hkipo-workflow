@@ -16,6 +16,8 @@ from .delivery import (DEFAULT_RECIPIENT, DeliveryError, WeChatClient,
                        smtp_send, upload_personal_qr, wechat_body_preview)
 from .render import article_html, article_text
 from .models import utcnow
+from .grey_covers import grey_cover, LABELS
+from .mobile_names import company_name_changes, correct_company_names
 
 
 class MobileWorkflow:
@@ -149,7 +151,12 @@ class MobileWorkflow:
         # In short grey-market notes each nonempty line is its own paragraph.
         # Keep the original bytes in author.txt and the existing layout elsewhere.
         from .render import CTA,RISK
-        prose=row['body']
+        grey=event.get('notification_kind')=='grey_analysis'
+        title,prose=row['title'],row['body']
+        changes=[]
+        if grey:
+            changes=company_name_changes(title+'\n'+prose)
+            title,prose=correct_company_names(title),correct_company_names(prose)
         # Remove only a trailing exact canonical footer supplied by the author;
         # retain every other word, including quotations in the middle.
         trimmed=prose.rstrip()
@@ -161,11 +168,10 @@ class MobileWorkflow:
             if re.fullmatch(r'[一二三四五]、(?:基本情况|财务情况|发行情况|估值分析|最后总结)|(?:营收|净利润|净亏损|现金流)(?:[（(][^（）()]+[）)])?',text):return 'heading'
             if re.match(r'^(?:申购时间|发行价格|每手股数|入场费|发行数量|市值|绿鞋|发行方案|保荐人|基石)：',text):return 'field'
             return 'author'
-        grey=event.get('notification_kind')=='grey_analysis'
         paragraphs=([line for line in prose.split('\n') if line.strip()] if grey else prose.split('\n\n'))
-        article={'title':row['title'],'blocks':[{'role':role_for(part),'text':part,'fact_ids':[]}
+        article={'title':title,'blocks':[{'role':'author' if grey else role_for(part),'text':part,'fact_ids':[]}
                  for part in paragraphs]}
-        body=article_html(article)
+        body=article_html(article,grey_note=grey)
         # The canonical appended CTA is last; an author may quote the same words
         # earlier and that quote must not move tables into their paragraph.
         marker=(body.index('data-branding="article-cta"') if 'data-branding="article-cta"' in body
@@ -180,7 +186,8 @@ class MobileWorkflow:
             if (grey and len(boundaries)==len(paragraphs) and type(position) is int
                     and 0<=position<len(boundaries)):
                 offset=boundaries[position]
-            tag=f'<p style="margin:0 0 16px"><img alt="{alt}" src="hkipo-image:{i}" style="width:100%;height:auto"/></p>'
+            align='text-align:center;' if grey else ''
+            tag=f'<p style="{align}margin:0 0 16px"><img alt="{alt}" src="hkipo-image:{i}" style="width:100%;height:auto"/></p>'
             inserts.setdefault(offset,[]).append(tag)
         for offset in sorted(inserts,reverse=True):
             body=body[:offset]+''.join(inserts[offset])+body[offset:]
@@ -196,6 +203,7 @@ class MobileWorkflow:
                   'html_sha256':hashlib.sha256(body.encode()).hexdigest(),
                   'source_images':[i['sha256'] for i in event['images']],
                   'source_event_sha256':fingerprint(event),'requires_word':False,'created_at':utcnow()}
+        if grey:manifest['name_corrections']=changes
         try:
             from .render import write_docx
             write_docx(article,root/'article.docx')
@@ -209,13 +217,13 @@ class MobileWorkflow:
         for i,item in enumerate(event['images']):
             mime='png' if Path(item['path']).suffix.lower()=='.png' else 'jpeg'
             visible=visible.replace('hkipo-image:'+str(i),'data:image/'+mime+';base64,'+base64.b64encode(Path(item['path']).read_bytes()).decode())
-        (root/'preview.html').write_text('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="max-width:660px;margin:24px auto;padding:0 12px;"><h1 style="font-size:22px">'+html.escape(row['title'])+'</h1>'+visible+'</body>',encoding='utf-8')
+        (root/'preview.html').write_text('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="max-width:660px;margin:24px auto;padding:0 12px;"><h1 style="font-size:22px">'+html.escape(title)+'</h1>'+visible+'</body>',encoding='utf-8')
         manifest['preview_sha256']=hashlib.sha256((root/'preview.html').read_bytes()).hexdigest()
         (root/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2))
         return manifest
 
     def process(self,raw_hash,directory,*,thumb_media_id=None,layout_approval=None,
-                cover_path=None,cover_authorized=False,cover_sha256=None,cover_info=None):
+                cover_path=None,cover_authorized=False,cover_sha256=None,cover_info=None,grey_covers=None):
         pending=next((r for r in self.replies.pending() if r['raw_hash']==raw_hash),None)
         if not pending:return {'status':'not_pending'}
         manifest=self.preview(pending,directory)
@@ -227,6 +235,17 @@ class MobileWorkflow:
                 or any(layout_approval.get(k)!=manifest[k] for k in keys)):
             return {'status':'needs_layout_acceptance'}
         event=self._reply_event(pending)
+        title=pending['title']
+        body=(Path(directory)/'article.html').read_text()
+        if len(title)>32 or len(wechat_body_preview(body))>=20000:return {'status':'content_limits_exceeded'}
+        selected=None
+        if event.get('notification_kind')=='grey_analysis':
+            from .render_profile import defaults
+            title=correct_company_names(title)
+            selected=grey_cover(pending,grey_covers if grey_covers is not None else self.config.get('grey_covers'),
+                                excluded=(thumb_media_id,defaults().get('thumb_media_id')))
+            if not selected:return {'status':'needs_cover'}
+            thumb_media_id,cover_info=selected['thumb_media_id'],selected['cover_info']
         cover=None
         if thumb_media_id is None:
             if cover_authorized is not True or cover_path is None:return {'status':'needs_cover'}
@@ -238,9 +257,6 @@ class MobileWorkflow:
                     hashlib.sha256(path.read_bytes()).hexdigest()!=cover_sha256):return {'status':'needs_cover'}
             cover=(path.name,path.read_bytes())
         elif not isinstance(thumb_media_id,str) or not thumb_media_id:return {'status':'needs_cover'}
-        body=(Path(directory)/'article.html').read_text()
-        preview=wechat_body_preview(body)
-        if len(pending['title'])>32 or len(preview)>=20000:return {'status':'content_limits_exceeded'}
         cfg=self.config.get('wechat',{})
         if not all(cfg.get(k) for k in ('appid','appsecret')):raise DeliveryError('wechat_configuration_incomplete')
         from .render_profile import draft_metadata
@@ -266,7 +282,7 @@ class MobileWorkflow:
                 body=body.replace('hkipo-image:'+str(i),url)
             if len(body)>=20000 or len(body.encode())>=1_000_000:
                 raise DeliveryError('wechat_content_limits_exceeded')
-            article={'article_type':'news','title':row['title'],'content':body,'thumb_media_id':cover_id,**metadata}
+            article={'article_type':'news','title':title,'content':body,'thumb_media_id':cover_id,**metadata}
             if row['draft_id']:
                 response=self.wechat.call('/cgi-bin/draft/update',{'access_token':token},{'media_id':row['draft_id'],'index':0,'articles':article})
                 if response.get('errcode') not in (0,'0'):raise DeliveryError('draft_update_receipt_missing')
@@ -276,6 +292,9 @@ class MobileWorkflow:
                 draft_id=response.get('media_id');operation='add'
                 if not isinstance(draft_id,str) or not draft_id:raise DeliveryError('draft_add_receipt_missing')
             receipt={'draft_id':draft_id,'operation':operation,'version':row['version'],'raw_hash':raw_hash,'html_sha256':hashlib.sha256(body.encode()).hexdigest(),'ui_verified':False}
+            if selected:
+                receipt.update(grey_cover=selected['choice'],cover_origin=selected['origin'],
+                               name_corrections=manifest['name_corrections'])
             if 'cover_info' in metadata:
                 receipt['draft_payload_sha256']=fingerprint(article)
             with self.replies.connect() as c:
@@ -304,10 +323,19 @@ class MobileWorkflow:
         with self.replies.connect() as c:
             roots=[r[0] for r in c.execute('SELECT message_id FROM reply_reminders WHERE event_id=? ORDER BY rowid DESC LIMIT 1',(row['event_id'],))]
         msg['References']=' '.join(roots+[row['message_id']])
-        msg['Subject']='【公众号草稿已更新】'+row['title']
-        summary=f"《{row['title']}》第{row['version']}版已存入公众号草稿箱，未公开发表。\n\n请在公众号草稿箱预览后发布。正文按你的原文保留，已补固定文末和个人微信二维码。\n\n"
+        saved=json.loads(row['receipt'])
+        updates=saved.get('name_corrections',[])
+        title=correct_company_names(row['title']) if updates else row['title']
+        msg['Subject']='【公众号草稿已更新】'+title
+        summary=f"《{title}》第{row['version']}版已存入公众号草稿箱，未公开发表。\n\n请在公众号草稿箱预览后发布。已补固定文末和个人微信二维码。\n\n"
         if row['event_id'].startswith('grey_analysis:'):
             from .notices import GREY_REPLY_GUIDE
+            if saved.get('grey_cover') in LABELS:
+                label=LABELS[saved['grey_cover']]
+                method={'author':'按你指定','title':'按标题','lead':'按首段','default':'语气不明确，默认选用'}
+                summary+=f"封面选用「{label}」（{method[saved['cover_origin']]}）。\n"
+            for edit in updates:
+                summary+=f"公司名已校正「{edit['from']}」为「{edit['to']}」，共 {edit['count']} 处。\n"
             count=len(json.loads(row['attachments_json']))
             summary+=f'本次稿件采用了 {count} 张作者配图，不含封面和二维码。\n\n'+GREY_REPLY_GUIDE+'\n'
         else:

@@ -140,6 +140,8 @@ def _submission(value):
     return title.group(1),body
 
 
+_COVERS = {'惊讶': 'surprise', '流泪': 'tears'}
+_COVER_LINE = re.compile(r'封面\s*[:：]\s*(.*)')
 _HISTORY = re.compile(r'-{2,}\s*(?:原始邮件|原始郵件|Original Message)\s*-{2,}', re.I)
 _SIGNATURE = re.compile(r'(?:发自我的|發自我的|Sent from my)\s*(?:iPhone|iPad)', re.I)
 _AMBIGUOUS = re.compile(
@@ -168,11 +170,23 @@ def _grey_submission(value):
     while start < len(lines) and not lines[start].strip():
         start += 1
     expected = None
-    if start < len(lines) and re.match(r'配图\s*[:：]', lines[start].strip()):
-        count = re.fullmatch(r'配图\s*[:：]\s*([0-4])\s*张?', lines[start].strip())
-        if not count:
-            raise ValueError('image_count_mismatch')
-        expected = int(count[1])
+    cover_choice = None
+    # Optional header controls may appear once each in either order. Only
+    # accept named choices: the author's mail never supplies a file or media ID.
+    while start < len(lines):
+        line = lines[start].strip()
+        cover = _COVER_LINE.fullmatch(line)
+        if cover:
+            if cover_choice is not None or cover[1] not in _COVERS:
+                raise ValueError('invalid_cover_choice')
+            cover_choice = _COVERS[cover[1]]
+        elif re.match(r'配图\s*[:：]', line):
+            count = re.fullmatch(r'配图\s*[:：]\s*([0-4])\s*张?', line)
+            if expected is not None or not count:
+                raise ValueError('image_count_mismatch')
+            expected = int(count[1])
+        else:
+            break
         start += 1
         while start < len(lines) and not lines[start].strip():
             start += 1
@@ -198,17 +212,19 @@ def _grey_submission(value):
     body = '\n'.join(author).rstrip('\n')
     if not body.strip() or body.strip() in ('填写完整正文', '填写完整新正文', '你的完整正文'):
         raise ValueError('empty_body')
+    if any(_COVER_LINE.match(line.strip()) for line in body.splitlines()):
+        raise ValueError('invalid_cover_choice')
     if any(_AMBIGUOUS.match(line.strip()) for line in body.splitlines()):
         raise ValueError('ambiguous_mobile_reply')
-    return title, body, expected
+    return title, body, expected, cover_choice
 
 
 def _parse_reply(msg, event_id):
     if not event_id.startswith('grey_analysis:'):
         title, body = _submission(_author_text(msg))
-        return title, body, _image_attachments(msg)
+        return title, body, _image_attachments(msg), None
     from .mail_images import grey_images
-    title, body, expected = _grey_submission(_author_text(msg, grey=True))
+    title, body, expected, cover_choice = _grey_submission(_author_text(msg, grey=True))
     # Some clients synthesize a separate plain-text placeholder for a CID.
     # Never include a filename, or mistake an unresolved placeholder for prose.
     placeholder = re.compile(r'\s*\[image:\s*[^]\n]+\]\s*', re.I)
@@ -223,15 +239,17 @@ def _parse_reply(msg, event_id):
         raise ValueError('missing_inline_image')
     if expected is not None and expected != len(images):
         raise ValueError('image_count_mismatch')
-    return title, body, images
+    return title, body, images, cover_choice
 
 
-def _submission_hash(title, body, attachments):
+def _submission_hash(title, body, attachments, cover_choice=None):
     # Keep old fingerprints for text and unpositioned images. Moving a picture
     # between paragraphs is an edit, even if its bytes and the text are unchanged.
     parts = [item['sha256'] + (':' + str(item['after_paragraph']) if 'after_paragraph' in item else '')
              for item in attachments]
     value = title + '\0' + body + ('\0' + ','.join(parts) if parts else '')
+    if cover_choice is not None:
+        value += '\0cover:' + cover_choice
     return hashlib.sha256(value.encode()).hexdigest()
 
 
@@ -263,9 +281,13 @@ class MailReplyStore:
             CREATE TABLE IF NOT EXISTS reply_reparse_audit(id INTEGER PRIMARY KEY,raw_hash TEXT NOT NULL,previous_reason TEXT,new_status TEXT NOT NULL,created_at TEXT NOT NULL);
             CREATE UNIQUE INDEX IF NOT EXISTS reply_versions ON reply_messages(event_id,version);
             ''')
+            # The grey and mobile workers share this ledger and can start together.
+            c.execute('BEGIN IMMEDIATE')
             columns={r[1] for r in c.execute('PRAGMA table_info(reply_messages)')}
             if 'attachments_json' not in columns:
                 c.execute("ALTER TABLE reply_messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'")
+            if 'cover_choice' not in columns:
+                c.execute("ALTER TABLE reply_messages ADD COLUMN cover_choice TEXT")
     def connect(self):
         c=sqlite3.connect(self.dbpath,timeout=30)
         os.chmod(self.dbpath,0o600)
@@ -305,6 +327,7 @@ class MailReplyStore:
             prior=c.execute('SELECT * FROM reply_messages WHERE raw_hash=?',(digest,)).fetchone()
             if prior:return dict(prior)|{'duplicate':True}
             attachments=[];status='rejected';reason=None;eid=None;version=None;title=None;body=None;content_hash=None;mid=None
+            cover_choice = None
             try:
                 msg=BytesParser(policy=policy.default).parsebytes(raw)
                 if any(part.defects for part in msg.walk()): raise ValueError('malformed_mime')
@@ -329,8 +352,8 @@ class MailReplyStore:
                 if eid.startswith('grey_analysis:') and _arrived_out_of_order(msg, same):
                     status='superseded'
                     raise ValueError('older_author_version')
-                title,body,attachments=_parse_reply(msg,eid)
-                content_hash=_submission_hash(title,body,attachments)
+                title,body,attachments,cover_choice=_parse_reply(msg,eid)
+                content_hash=_submission_hash(title,body,attachments,cover_choice)
                 if attachments:
                     root=Path(self.dbpath).parent/'reply-originals'/digest
                     root.mkdir(parents=True,exist_ok=True,mode=0o700);os.chmod(root,0o700)
@@ -339,16 +362,17 @@ class MailReplyStore:
                         path.write_bytes(item.pop('data'));os.chmod(path,0o600)
                         item['path']=str(path.resolve())
                 if same and same['content_hash']==content_hash:
-                    c.execute('INSERT INTO reply_messages(raw_hash,message_id,raw,event_id,version,status,reason,title,body,content_hash,created_at,attachments_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(digest,mid,raw,eid,None,'duplicate',None,title,body,content_hash,utcnow(),json.dumps(attachments)))
-                    return dict(c.execute('SELECT * FROM reply_messages WHERE raw_hash=?',(digest,)).fetchone())|{'duplicate':True}
-                version=c.execute('SELECT COALESCE(MAX(version),0)+1 FROM reply_messages WHERE event_id=?',(eid,)).fetchone()[0]
-                # A newer explicit version replaces only unstarted work.
-                c.execute("UPDATE reply_messages SET status='superseded' WHERE event_id=? AND status='pending'",(eid,))
-                c.execute('INSERT OR IGNORE INTO reply_drafts(event_id) VALUES(?)',(eid,));status='pending'
+                    status='duplicate'
+                else:
+                    version=c.execute('SELECT COALESCE(MAX(version),0)+1 FROM reply_messages WHERE event_id=?',(eid,)).fetchone()[0]
+                    # A newer explicit version replaces only unstarted work.
+                    c.execute("UPDATE reply_messages SET status='superseded' WHERE event_id=? AND status='pending'",(eid,))
+                    c.execute('INSERT OR IGNORE INTO reply_drafts(event_id) VALUES(?)',(eid,));status='pending'
             except (ValueError,LookupError,UnicodeError,TypeError,RecursionError) as exc:
                 reason=str(exc)
-            c.execute('INSERT INTO reply_messages(raw_hash,message_id,raw,event_id,version,status,reason,title,body,content_hash,created_at,attachments_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(digest,mid,raw,eid,version,status,reason,title,body,content_hash,utcnow(),json.dumps(attachments)))
+            c.execute('INSERT INTO reply_messages(raw_hash,message_id,raw,event_id,version,status,reason,title,body,content_hash,created_at,attachments_json,cover_choice) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(digest,mid,raw,eid,version,status,reason,title,body,content_hash,utcnow(),json.dumps(attachments),cover_choice))
             row=dict(c.execute('SELECT * FROM reply_messages WHERE raw_hash=?',(digest,)).fetchone())
+            if status=='duplicate':row['duplicate']=True
             return row
     def reparse_clarification(self, raw_hash, *, authenticated_sender=None):
         """Reparse retained authenticated input after a parser fix, with audit.
@@ -383,8 +407,8 @@ class MailReplyStore:
                        AND rowid>(SELECT rowid FROM reply_messages WHERE raw_hash=?)''',
                     (row['event_id'],raw_hash)).fetchone():
                 raise ValueError('Newer author version already accepted')
-            title, body, attachments = _parse_reply(msg, row['event_id'])
-            content_hash = _submission_hash(title,body,attachments)
+            title, body, attachments, cover_choice = _parse_reply(msg, row['event_id'])
+            content_hash = _submission_hash(title,body,attachments,cover_choice)
             if attachments:
                 root = Path(self.dbpath).parent/'reply-originals'/raw_hash
                 root.mkdir(parents=True, exist_ok=True, mode=0o700); os.chmod(root, 0o700)
@@ -400,7 +424,7 @@ class MailReplyStore:
                 c.execute("UPDATE reply_messages SET status='superseded' WHERE event_id=? AND status='pending'", (row['event_id'],))
                 c.execute('INSERT OR IGNORE INTO reply_drafts(event_id) VALUES(?)', (row['event_id'],))
             c.execute('INSERT INTO reply_reparse_audit(raw_hash,previous_reason,new_status,created_at) VALUES(?,?,?,?)', (raw_hash, row['reason'], status, utcnow()))
-            c.execute('UPDATE reply_messages SET version=?,status=?,reason=NULL,title=?,body=?,content_hash=?,attachments_json=? WHERE raw_hash=?', (version, status, title, body, content_hash, json.dumps(attachments), raw_hash))
+            c.execute('UPDATE reply_messages SET version=?,status=?,reason=NULL,title=?,body=?,content_hash=?,attachments_json=?,cover_choice=? WHERE raw_hash=?', (version, status, title, body, content_hash, json.dumps(attachments), cover_choice, raw_hash))
             return dict(c.execute('SELECT * FROM reply_messages WHERE raw_hash=?', (raw_hash,)).fetchone())
 
     def pending(self):

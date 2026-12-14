@@ -36,6 +36,7 @@ class MobileSettings:
     research_root:str|None=None
     grey_settings:str|None=None
     notify_grey_failures:bool=True
+    grey_covers:dict=field(default_factory=dict)
     def __post_init__(self):
         if any(type(getattr(self,k)) is not bool for k in ('enable_deliveries','acceptance_mode','table_cover_authorized','notify_grey_failures')):
             raise ValueError('Delivery switches must be JSON booleans')
@@ -67,7 +68,7 @@ class MobileService:
         return flow.process(row['raw_hash'],directory,thumb_media_id=settings.thumb_media_id,
                             layout_approval=layout['approval'],cover_path=cover,
                             cover_authorized=settings.table_cover_authorized or bool(settings.default_cover_path),
-                            cover_sha256=settings.default_cover_sha256)
+                            cover_sha256=settings.default_cover_sha256,grey_covers=settings.grey_covers)
 
     def cycle(self):
         with singleton_lock(self.root/'.mobile.lock') as acquired:

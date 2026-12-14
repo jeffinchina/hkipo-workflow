@@ -38,7 +38,8 @@ def _paragraph_boundaries(visible, author_body):
     start = 0
     if lines and re.fullmatch(r'标题[:：].+', lines[0]):
         start = 1
-        if start < len(lines) and re.fullmatch(r'配图[:：][0-4]张?', lines[start]):
+        while start < len(lines) and re.fullmatch(
+                r'配图[:：][0-4]张?|封面[:：](?:惊讶|流泪)', lines[start]):
             start += 1
         if start < len(lines) and re.fullmatch(r'正文[:：]', lines[start]):
             start += 1

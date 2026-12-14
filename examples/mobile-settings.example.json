@@ -6,6 +6,7 @@
   "acceptance_mode": false,
   "accepted_event_ids": [],
   "thumb_media_id": null,
+  "grey_covers": {},
   "table_cover_authorized": false,
   "scan_seconds": 60,
   "max_drafts": 3,

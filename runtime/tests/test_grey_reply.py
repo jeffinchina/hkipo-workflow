@@ -14,6 +14,7 @@ from hkipo.notices import NoticeBridge
 from test_mail_images import PNG, JPEG
 from test_mail_transport import FakeIMAP
 from test_mobile import FakeWeChat
+from test_grey_covers import covers
 
 
 class GreyReplies(unittest.TestCase):
@@ -175,10 +176,58 @@ class GreyReplies(unittest.TestCase):
             self.assertEqual(len(manifest['source_images']),2-index)
             self.assertEqual((dest/'preview.html').read_text().count('<img '),3-index)
             result=self.flow.process(row['raw_hash'],dest,layout_approval=dict(manifest,confirmed=True),
-                                     thumb_media_id='cover')
+                                     thumb_media_id='cover',grey_covers=covers())
             self.assertEqual(result['receipt']['operation'],'add' if index==1 else 'update')
             self.assertEqual(result['receipt']['draft_id'],'draft-fixed')
             self.flow.send_receipt(row['raw_hash'],authorized=True)
             self.assertIn(f'{2-index} 张作者配图', self.sent[-1].get_content())
         self.assertEqual(len(self.wechat.mutations()),2)
         self.assertFalse(any('publish' in call[0] for call in self.wechat.calls))
+
+    def test_name_corrections_cover_and_layout_match_the_saved_payload(self):
+        raw = '宝济元和涨了2.5%。我仍然谨慎。\n另一段，观点不变。'
+        sent = self.mail('标题：宝济元和 失望\n' + raw)
+        row = self.ingest(sent)
+        dest = self.root / 'review'
+        manifest = self.flow.preview(row, dest)
+        self.assertEqual((dest/'author.txt').read_text(), raw)
+        self.assertEqual(row['raw'], sent.as_bytes())
+        self.assertEqual(manifest['name_corrections'][0]['count'], 2)
+        self.assertNotIn('宝济元和', (dest/'preview.html').read_text())
+        self.assertIn('保济元和 失望', (dest/'article.txt').read_text())
+        approval = dict(manifest, confirmed=True)
+        result = self.flow.process(row['raw_hash'], dest, layout_approval=approval, thumb_media_id='offer')
+        self.assertEqual(result['status'], 'needs_cover')
+        self.assertFalse(self.wechat.calls)
+        result = self.flow.process(row['raw_hash'], dest, layout_approval=approval, thumb_media_id='offer',
+                                   grey_covers=covers())
+        self.assertEqual(result['status'], 'confirmed')
+        article = self.wechat.mutations()[0][1]['articles'][0]
+        self.assertEqual(article['title'], '保济元和 失望')
+        self.assertEqual(article['thumb_media_id'], 'test-tears')
+        self.assertEqual(article['cover_info'], covers()['tears']['cover_info'])
+        body = article['content']
+        self.assertIn('保济元和涨了2.5%。我仍然谨慎。', body)
+        self.assertIn('另一段，观点不变。', body)
+        self.assertNotIn('宝济元和', body)
+        self.assertEqual(body.count('margin:16px 0 24px'), 2)
+        self.assertEqual(body.count('data-branding="personal-wechat-qr"'), 1)
+        self.assertEqual(body.count('data-branding="article-cta"'), 1)
+        self.flow.send_receipt(row['raw_hash'], authorized=True)
+        self.assertIn('保济元和', str(self.sent[-1]['Subject']))
+        self.assertIn('公司名已校正「宝济元和」为「保济元和」，共 2 处', self.sent[-1].get_content())
+        self.assertIn('流泪', self.sent[-1].get_content())
+        self.assertNotIn('test-tears', self.sent[-1].get_content())
+
+    def test_manual_choice_is_only_used_as_cover_and_can_update_the_same_draft(self):
+        for n, (directive, name) in enumerate([('', 'tears'), ('封面：惊讶\n', 'surprise')], 1):
+            row = self.ingest(self.mail('标题：失望\n' + directive + '我的正文', n))
+            dest = self.root / str(n)
+            result = self.flow.process(row['raw_hash'], dest, grey_covers=covers(),
+                layout_approval=dict(self.flow.preview(row, dest), confirmed=True))
+            self.assertEqual(result['receipt']['operation'], 'add' if n == 1 else 'update')
+            payload = self.wechat.mutations()[-1][1]['articles']
+            article = payload[0] if n == 1 else payload
+            self.assertEqual(article['thumb_media_id'], 'test-' + name)
+            self.assertNotIn('封面：', article['content'])
+            self.assertEqual((dest/'author.txt').read_text(), '我的正文')
