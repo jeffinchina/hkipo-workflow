@@ -68,6 +68,18 @@ class GreyServiceTests(unittest.TestCase):
         self.assertNotIn('开盘：',text);self.assertNotIn('secret',text)
         self.assertIn('正式配发公告尚未公布',text)
 
+    def test_source_failures_only_record_known_safe_diagnostics(self):
+        from hkipo.grey_source import GreySourceUnavailable
+        self.service.cycle(at('16:00'))
+        for moment,code,expected in [('18:31','security_not_in_current_official_grey_list',
+                                    'security_not_in_current_official_grey_list'),
+                                   ('18:34','untrusted details','GreySourceUnavailable')]:
+            def fail(_):raise GreySourceUnavailable(code)
+            self.service.collector=fail
+            self.service.clock=lambda:at(moment)
+            self.service.cycle(at(moment))
+            self.assertEqual(self.service.store.rows()[0]['reason'],'grey_source_'+expected)
+
     def test_restart_no_duplicate_and_unknown_outcome_never_retries(self):
         self.service.cycle(at('16:00'));self.service.cycle(at('18:31'));self.smtp_fails=True
         self.service.cycle(at('18:40'))
@@ -154,6 +166,68 @@ class GreyServiceTests(unittest.TestCase):
         self.service.cycle(at('18:40'))
         self.assertEqual(self.sent,[])
         self.assertIn('superseded',{r['delivery_status'] for r in self.service.store.rows()})
+
+    def _offer(self,code='01234',episode='episode1',published=None):
+        event=dict(event_id='offer-'+episode,kind='offer',stock_code=code,stock_name='示例公司',
+                   published_at=published or at('09:00').isoformat(),url='https://www.hkexnews.hk/offer.pdf')
+        with self.state.connect() as c:
+            c.execute('INSERT INTO events VALUES(?,?,0,?)',(event['event_id'],json.dumps(event),'now'))
+        self.state.confirm_classification(event['event_id'],'common_equity','ipo_offer','prospectus',episode)
+
+    def _calendar_codes(self,when,*codes,**changes):
+        base=session()
+        base.pop('episode_id')
+        base.update(ipo_price='9-11',captured_at=at(when).isoformat())
+        base.update(changes)
+        self.service.calendar_fetcher=lambda:[dict(base,stock_code=code) for code in codes]
+        self.service._calendar(at(when))
+        return {r['payload']['stock_code']:r['delivery_status'] for r in self.service.store.rows()}
+
+    def test_withdrawn_code_replaced_across_venues_after_official_confirmation(self):
+        self.settings.provider=None
+        self._calendar_codes('10:00','01324')
+        self.assertEqual(self._calendar_codes('10:30','01234'),{'01324':'pending','01234':'pending'})
+        self._offer()
+        self.assertEqual(self._calendar_codes('11:00','01234'),{'01324':'superseded','01234':'pending'})
+        self._calendar_codes('11:30','01324')
+        rows=self.service.store.rows()
+        self.assertEqual(sum(r['reason']=='official_stock_code_correction' for r in rows),2)
+        self.assertEqual(len(self.service.store.collection_due(at('18:31'))),2)
+        self.service.cycle(at('18:40'))
+        self.assertEqual(len(self.sent),1)
+        self.assertIn('01234',str(self.sent[0]['Subject']))
+
+    def test_concurrent_codes_and_late_old_issuer_confirmation_never_merge(self):
+        self._offer()
+        self._calendar_codes('10:00','01324')
+        self.assertEqual(self._calendar_codes('10:30','01324','01234')['01324'],'pending')
+        self._offer('01324','episode2')
+        self.assertEqual(self._calendar_codes('11:00','01234')['01324'],'pending')
+
+    def test_code_correction_requires_matching_terms_and_fresh_preopen_capture(self):
+        self._offer()
+        self._calendar_codes('10:00','01324')
+        for when,changes in [('10:30',dict(ipo_price='10-12')),('11:00',dict(ipo_price=None)),
+                             ('11:30',dict(listing_date='2026-11-25')),('12:00',dict(issuer='另一家公司')),
+                             ('12:30',dict(captured_at=at('09:30').isoformat())),('16:30',{})]:
+            with self.subTest(when=when):
+                self.assertEqual(self._calendar_codes(when,'01234',**changes)['01324'],'pending')
+
+    def test_ambiguous_official_episodes_do_not_retire_another_code(self):
+        self._offer()
+        self._offer(episode='episode2',published='2026-11-20T09:00:00+08:00')
+        self._calendar_codes('10:00','01324')
+        self.assertEqual(self._calendar_codes('10:30','01234')['01324'],'pending')
+
+    def test_partial_calendar_cannot_retire_a_pending_code(self):
+        self._offer()
+        self._calendar_codes('10:00','01324')
+        def incomplete():
+            yield dict(session(),ipo_price='9-11',captured_at=at('10:30').isoformat())
+            raise OSError('incomplete calendar')
+        self.service.calendar_fetcher=incomplete
+        self.service._calendar(at('10:30'))
+        self.assertEqual([r['payload']['stock_code'] for r in self.service.store.due(at('18:40'))],['01324'])
 
     def test_old_async_result_cannot_downgrade_a_new_verified_packet(self):
         self.service.cycle(at('16:00'));row=self.service.store.rows()[0]

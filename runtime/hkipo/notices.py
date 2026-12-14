@@ -12,6 +12,13 @@ from .models import canonical_url
 
 KINDS = {'allotment_writing', 'allotment_notice', 'exception_notice', 'grey_analysis'}
 
+GREY_REPLY_GUIDE = (
+    '直接回复本邮件，第一行写「标题：你的标题」，下一行起写完整正文。原来的完整模板也可以用。\n'
+    '可附最多 4 张 PNG 或 JPEG，每张小于 5 MB。想核对张数，可在标题下单独写「配图：1」'
+    '（数字按实际张数填写），再换行写正文。张数不符会暂停并提醒你。\n'
+    '保留你的原文，只存公众号私有草稿。修改时请重新提交全文和本次需要的全部配图。'
+)
+
 
 def make_official_event(doc_event, episode_id=None, *, source_hash):
     d = doc_event.to_dict() if hasattr(doc_event, 'to_dict') else dict(doc_event)
@@ -77,8 +84,10 @@ class NoticeBridge:
         msg = EmailMessage(policy=SMTP)
         msg['From'] = cfg['user']; msg['To'] = recipient_header(recipients); msg['Reply-To'] = cfg['user']
         msg['Subject'] = subject; msg['Message-ID'] = mid
+        guide = (GREY_REPLY_GUIDE if event['notification_kind']=='grey_analysis' else
+                 '请回复标题、完整正文及可选图片，仅生成本人公众号草稿。\n标题：填写标题\n正文：\n填写完整正文\n【正文结束】')
         msg.set_content(text + '\n\n' + event['issuer'] + '（' + event['stock_code'] + '）\n发行期：' + event['episode'] + '\n来源：' + event['source_url'] + '\n来源时间：' + event['source_time'] +
-                        '\n\n请回复标题、完整正文及可选图片，仅生成本人公众号草稿。\n标题：填写标题\n正文：\n填写完整正文\n【正文结束】\n')
+                        '\n\n' + guide + '\n')
         self.flow.replies.remember_reminder(msg.as_bytes(), event['event_id'])
         try:
             receipt = self.flow.smtp_sender(cfg, msg, recipient_target(recipients))

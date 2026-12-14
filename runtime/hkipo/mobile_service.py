@@ -12,6 +12,7 @@ from .delivery import DEFAULT_RECIPIENT,load_private_config
 from .mail_reply import MailReplyStore
 from .mail_transport import poll_replies
 from .mobile import MobileWorkflow
+from .mobile_issues import GreyReplyIssues
 from .mobile_layout import approve_layout
 from .service import singleton_lock
 
@@ -34,8 +35,9 @@ class MobileSettings:
     official_snapshot_dir:str|None=None
     research_root:str|None=None
     grey_settings:str|None=None
+    notify_grey_failures:bool=True
     def __post_init__(self):
-        if any(type(getattr(self,k)) is not bool for k in ('enable_deliveries','acceptance_mode','table_cover_authorized')):
+        if any(type(getattr(self,k)) is not bool for k in ('enable_deliveries','acceptance_mode','table_cover_authorized','notify_grey_failures')):
             raise ValueError('Delivery switches must be JSON booleans')
         if (not isinstance(self.accepted_event_ids,list) or
                 any(not isinstance(e,str) or not e for e in self.accepted_event_ids)):
@@ -49,6 +51,23 @@ class MobileService:
         self.root.mkdir(parents=True,exist_ok=True,mode=0o700)
         self.poller=poller or poll_replies;self.layout_checker=layout_checker or approve_layout
         self.flow_factory=flow_factory or MobileWorkflow
+
+    def _draft(self,flow,row):
+        settings=self.settings
+        directory=self.root/'replies'/row['raw_hash']
+        flow.preview(row,directory)
+        if not settings.enable_deliveries:
+            return {'status':'preview_ready_delivery_disabled','raw_hash':row['raw_hash']}
+        layout=self.layout_checker(directory,settings.template_approval)
+        if layout.get('status')!='approved_local_layout':
+            return {'status':layout.get('status'),'raw_hash':row['raw_hash']}
+        event=flow.event(row['event_id'])
+        cover=(event['images'][0]['path'] if settings.table_cover_authorized and event['images']
+               else settings.default_cover_path)
+        return flow.process(row['raw_hash'],directory,thumb_media_id=settings.thumb_media_id,
+                            layout_approval=layout['approval'],cover_path=cover,
+                            cover_authorized=settings.table_cover_authorized or bool(settings.default_cover_path),
+                            cover_sha256=settings.default_cover_sha256)
 
     def cycle(self):
         with singleton_lock(self.root/'.mobile.lock') as acquired:
@@ -68,7 +87,12 @@ class MobileService:
                 # Fixed-deadline reminders run before slower mailbox reads.
                 grey_result=grey.cycle()
             # Receive only registered reminders; no inbox-wide content reads.
-            incoming=self.poller(replies,config.get('email',{}))
+            issues=(GreyReplyIssues(flow) if settings.enable_deliveries and not settings.acceptance_mode
+                    and settings.notify_grey_failures else None)
+            try:
+                incoming=self.poller(replies,config.get('email',{}))
+            finally:
+                if issues:issues.track_fresh()
             alerts=[];drafts=[]
             if settings.enable_deliveries:
                 from .reminders import ReminderStore
@@ -89,23 +113,14 @@ class MobileService:
                     if settings.acceptance_mode and eid not in settings.accepted_event_ids:continue
                     if event.get('replay') and eid not in settings.accepted_event_ids:continue
                     alerts.append(flow.send_reminder(eid,authorized=True))
+            attempts={}
             for row in replies.pending()[:settings.max_drafts]:
                 eid=row['event_id']
                 if settings.acceptance_mode and eid not in settings.accepted_event_ids:continue
-                directory=self.root/'replies'/row['raw_hash']
-                flow.preview(row,directory)
-                if not settings.enable_deliveries:
-                    drafts.append({'status':'preview_ready_delivery_disabled','raw_hash':row['raw_hash']});continue
-                layout=self.layout_checker(directory,settings.template_approval)
-                if layout.get('status')!='approved_local_layout':
-                    drafts.append({'status':layout.get('status'),'raw_hash':row['raw_hash']});continue
-                event=flow.event(eid)
-                cover=(event['images'][0]['path'] if settings.table_cover_authorized and event['images']
-                       else settings.default_cover_path)
-                result=flow.process(row['raw_hash'],directory,thumb_media_id=settings.thumb_media_id,
-                                    layout_approval=layout['approval'],cover_path=cover,
-                                    cover_authorized=settings.table_cover_authorized or bool(settings.default_cover_path),
-                                    cover_sha256=settings.default_cover_sha256)
+                try:result=self._draft(flow,row)
+                except Exception:
+                    result={'status':'draft_preparation_failed','raw_hash':row['raw_hash']}
+                attempts[row['raw_hash']]=result
                 if result.get('status')=='confirmed':result['mail_receipt']=flow.send_receipt(row['raw_hash'],authorized=True)
                 drafts.append(result)
             # A prior confirmed draft with an unsent receipt must be recoverable
@@ -117,6 +132,9 @@ class MobileService:
                     if not settings.acceptance_mode or eid in settings.accepted_event_ids:
                         flow.send_receipt(raw,authorized=True)
             result={'status':'ok','incoming':incoming,'reminders':alerts,'drafts':drafts,'delivery_enabled':settings.enable_deliveries}
+            if issues:
+                notices=issues.dispatch(attempts)
+                if notices:result['grey_issue_mail']=notices
             if grey_result is not None:result['grey_analysis']=grey_result
             return result
 

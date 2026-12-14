@@ -2,7 +2,8 @@
 
 Adapter contract: register_reminder only after a real reminder send; supply a
 trusted authenticated_sender from mailbox authentication policy (not From alone).
-Submit UTF-8 author text as 标题: ... / 正文: ... / 【正文结束】 on own lines.
+The full template works on every thread. Registered grey-analysis replies can
+also use a leading 标题: ... followed directly by the author's paragraphs.
 Only pending rows are executable. needs_clarification/rejected rows never queue.
 Workers reserve() before draft effects; an unknown reservation requires manual
 reconciliation through complete(), never an automatic second create. One event
@@ -16,7 +17,7 @@ import re
 import sqlite3
 from email import policy
 from email.parser import BytesParser
-from email.utils import getaddresses
+from email.utils import getaddresses, parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from .models import utcnow
@@ -26,27 +27,37 @@ END = '【正文结束】'
 
 
 class _HTMLText(HTMLParser):
-    def __init__(self):
+    def __init__(self, *, grey=False):
         super().__init__(convert_charrefs=True); self.parts=[]; self.skip=0; self.quoted=0
+        self.grey=grey
+        self.finished=False
     def handle_starttag(self, tag, attrs):
+        if self.finished: return
+        if self.grey and not self.quoted and not self.skip:
+            attributes=dict(attrs)
+            if ((attributes.get('id') or '').casefold() in {'qqmailsignature','original-content'}
+                    or set((attributes.get('class') or '').split()) & {'gmail_signature','gmail_quote'}):
+                self.finished=True
+                return
         if tag in {'script','style'}: self.skip += 1
         if tag == 'blockquote':
             self.quoted += 1; self.parts.append('\n')
         if not self.skip and tag in {'br','p','div','li'}: self.parts.append('\n')
     def handle_endtag(self, tag):
+        if self.finished: return
         if tag in {'script','style'} and self.skip: self.skip -= 1
         if tag == 'blockquote' and self.quoted:
             self.quoted -= 1; self.parts.append('\n')
         if not self.skip and tag in {'p','div','li'}: self.parts.append('\n')
     def handle_data(self, data):
-        if not self.skip:
+        if not self.skip and not self.finished:
             # Keep quote context visible to the conservative submission parser.
             # A quoted template cannot become a new author block, and an author
             # quotation inside the block needs clarification rather than loss.
             self.parts.append('\n'.join('> '+line for line in data.split('\n')) if self.quoted else data)
 
 
-def _author_text(msg):
+def _author_text(msg, *, grey=False):
     plain=[]; html=[]
     def walk(part):
         # Never descend attached messages or attached multipart containers.
@@ -62,7 +73,7 @@ def _author_text(msg):
     if len(choices)!=1: raise ValueError('ambiguous_body_parts')
     value=choices[0]
     if not plain:
-        parser=_HTMLText();parser.feed(value);value=''.join(parser.parts)
+        parser=_HTMLText(grey=grey);parser.feed(value);parser.close();value=''.join(parser.parts)
     return value.replace('\r\n','\n').replace('\r','\n')
 
 
@@ -127,6 +138,105 @@ def _submission(value):
     if any(re.match(r'^\s*(>|On .+wrote:|在.+写道[:：]|-{2,}\s*Original Message)',s) for s in body.split('\n')):
         raise ValueError('quoted_history_inside_body')
     return title.group(1),body
+
+
+_HISTORY = re.compile(r'-{2,}\s*(?:原始邮件|原始郵件|Original Message)\s*-{2,}', re.I)
+_SIGNATURE = re.compile(r'(?:发自我的|發自我的|Sent from my)\s*(?:iPhone|iPad)', re.I)
+_AMBIGUOUS = re.compile(
+    r'(?:>|-{2,}\s*(?:原始邮|原始郵|原邮件|转发邮件|轉寄郵件|Original Message|Forwarded)'
+    r'|On .+wrote:|.+(?:写道|寫道)\s*[:：]'
+    r'|(?:发件人|寄件者|From|收件人|发送时间|Subject|主题|标题|配图|正文)\s*[:：]'
+    r'|--$|发自我的|發自我的|Sent from my |.*暗盘收盘点评$)', re.I)
+
+
+def _grey_submission(value):
+    """Read just the new reply. Never borrow a delimiter from a quoted reminder."""
+    lines = value.strip('\n').split('\n')
+    first = next((i for i, line in enumerate(lines) if line.strip()), None)
+    if first is None:
+        raise ValueError('missing_explicit_submission')
+    lines = lines[first:]
+    title_line = lines[0].strip()
+    if not re.fullmatch(r'标题[:：][ \t]*\S.*', title_line):
+        raise ValueError('missing_explicit_title')
+    # QQ can collapse these labels, including when using the original template.
+    title_line = re.sub(r'[ \t]+正文[:：]$', '', title_line)
+    title = title_line[3:].strip()
+    if not title or title in ('填写标题', '你的标题') or END in title:
+        raise ValueError('missing_explicit_title')
+    start = 1
+    while start < len(lines) and not lines[start].strip():
+        start += 1
+    expected = None
+    if start < len(lines) and re.match(r'配图\s*[:：]', lines[start].strip()):
+        count = re.fullmatch(r'配图\s*[:：]\s*([0-4])\s*张?', lines[start].strip())
+        if not count:
+            raise ValueError('image_count_mismatch')
+        expected = int(count[1])
+        start += 1
+        while start < len(lines) and not lines[start].strip():
+            start += 1
+    if start < len(lines) and re.fullmatch(r'正文[:：]', lines[start].strip()):
+        start += 1
+    author = []
+    for line in lines[start:]:
+        clean = line.strip()
+        if _HISTORY.fullmatch(clean):
+            break
+        if END in line:
+            head, _, tail = line.partition(END)
+            if tail.strip():
+                raise ValueError('ambiguous_mobile_reply')
+            if head.strip():
+                author.append(head)
+            break
+        author.append(line)
+    while author and not author[-1].strip():
+        author.pop()
+    if author and _SIGNATURE.fullmatch(author[-1].strip()):
+        author.pop()
+    body = '\n'.join(author).rstrip('\n')
+    if not body.strip() or body.strip() in ('填写完整正文', '填写完整新正文', '你的完整正文'):
+        raise ValueError('empty_body')
+    if any(_AMBIGUOUS.match(line.strip()) for line in body.splitlines()):
+        raise ValueError('ambiguous_mobile_reply')
+    return title, body, expected
+
+
+def _parse_reply(msg, event_id):
+    if not event_id.startswith('grey_analysis:'):
+        title, body = _submission(_author_text(msg))
+        return title, body, _image_attachments(msg)
+    from .mail_images import grey_images
+    title, body, expected = _grey_submission(_author_text(msg, grey=True))
+    images = grey_images(msg)
+    # Some clients synthesize a separate plain-text placeholder for a CID.
+    # Never include a filename, or mistake an unresolved placeholder for prose.
+    placeholder = re.compile(r'\s*\[image:\s*[^]\n]+\]\s*', re.I)
+    lines = body.split('\n')
+    markers = [i for i, line in enumerate(lines) if placeholder.fullmatch(line)]
+    if markers:
+        if len(markers) > len(images):
+            raise ValueError('missing_inline_image')
+        body = '\n'.join(line for i, line in enumerate(lines) if i not in markers).strip('\n')
+        if not body.strip():
+            raise ValueError('empty_body')
+    if expected is not None and expected != len(images):
+        raise ValueError('image_count_mismatch')
+    return title, body, images
+
+
+def _arrived_out_of_order(msg, latest):
+    """A lagging Sent copy must not replace a later, already accepted draft."""
+    if not latest or not msg.get('Date'):
+        return False
+    previous = BytesParser(policy=policy.default).parsebytes(latest['raw'], headersonly=True)
+    try:
+        stamp = parsedate_to_datetime(str(msg['Date']))
+        last = parsedate_to_datetime(str(previous['Date']))
+        return stamp.utcoffset() is not None and last.utcoffset() is not None and stamp < last
+    except (ValueError, TypeError, OverflowError):
+        return False
 
 
 class MailReplyStore:
@@ -202,9 +312,15 @@ class MailReplyStore:
                 ids=set(_IDS.findall(refs))
                 events={r[0] for ident in ids for r in c.execute('SELECT event_id FROM reply_reminders WHERE message_id=?',(ident,))}
                 if len(events)!=1: raise ValueError('unmatched_or_ambiguous_thread')
-                eid=events.pop();status='needs_clarification'
-                title,body=_submission(_author_text(msg))
-                attachments=_image_attachments(msg)
+                eid=events.pop()
+                if eid.startswith('grey_analysis:') and str(msg.get('Auto-Submitted','no')).strip().lower()!='no':
+                    raise ValueError('automated_reply')
+                status='needs_clarification'
+                same=c.execute('SELECT * FROM reply_messages WHERE event_id=? AND version IS NOT NULL ORDER BY version DESC LIMIT 1',(eid,)).fetchone()
+                if eid.startswith('grey_analysis:') and _arrived_out_of_order(msg, same):
+                    status='superseded'
+                    raise ValueError('older_author_version')
+                title,body,attachments=_parse_reply(msg,eid)
                 content_hash=hashlib.sha256((title+'\0'+body+('\0'+','.join(i['sha256'] for i in attachments) if attachments else '')).encode()).hexdigest()
                 if attachments:
                     root=Path(self.dbpath).parent/'reply-originals'/digest
@@ -213,7 +329,6 @@ class MailReplyStore:
                         path=root/(str(i)+('.png' if item['mime']=='image/png' else '.jpg'))
                         path.write_bytes(item.pop('data'));os.chmod(path,0o600)
                         item['path']=str(path.resolve())
-                same=c.execute('SELECT * FROM reply_messages WHERE event_id=? AND version IS NOT NULL ORDER BY version DESC LIMIT 1',(eid,)).fetchone()
                 if same and same['content_hash']==content_hash:
                     c.execute('INSERT INTO reply_messages(raw_hash,message_id,raw,event_id,version,status,reason,title,body,content_hash,created_at,attachments_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(digest,mid,raw,eid,None,'duplicate',None,title,body,content_hash,utcnow(),json.dumps(attachments)))
                     return dict(c.execute('SELECT * FROM reply_messages WHERE raw_hash=?',(digest,)).fetchone())|{'duplicate':True}
@@ -254,8 +369,12 @@ class MailReplyStore:
             events = {r[0] for ref in refs for r in c.execute('SELECT event_id FROM reply_reminders WHERE message_id=?', (ref,))}
             if events != {row['event_id']}:
                 raise ValueError('Retained thread association changed')
-            title, body = _submission(_author_text(msg))
-            attachments = _image_attachments(msg)
+            if row['event_id'].startswith('grey_analysis:') and c.execute(
+                    '''SELECT 1 FROM reply_messages WHERE event_id=? AND version IS NOT NULL
+                       AND rowid>(SELECT rowid FROM reply_messages WHERE raw_hash=?)''',
+                    (row['event_id'],raw_hash)).fetchone():
+                raise ValueError('Newer author version already accepted')
+            title, body, attachments = _parse_reply(msg, row['event_id'])
             content_hash = hashlib.sha256((title+'\0'+body+('\0'+','.join(i['sha256'] for i in attachments) if attachments else '')).encode()).hexdigest()
             if attachments:
                 root = Path(self.dbpath).parent/'reply-originals'/raw_hash

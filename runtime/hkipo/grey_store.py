@@ -73,6 +73,37 @@ class GreyStore:
                       (sid,d.isoformat(),due.isoformat(),session['session_end'],now.isoformat(),raw,state,now.isoformat()))
         return sid
 
+    def reconcile_calendar_codes(self,current,now,offer_ids):
+        """Retire a withdrawn typo only with unambiguous pre-open evidence."""
+        if not current:return
+        active_codes={s['stock_code'] for s in current}
+        active_ids={identity(s) for s in current}
+        fields=('schedule_source_url','trade_date','listing_date','session_start','session_end','ipo_price')
+        with self.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            groups={}
+            for row in c.execute("SELECT * FROM grey_sessions WHERE delivery_status='pending' ORDER BY first_seen"):
+                session=json.loads(row['payload'])
+                if session.get('issuer'):
+                    groups.setdefault((session['provider'],session['issuer']),[]).append((row,session))
+            for group in groups.values():
+                if len(group)!=2:continue
+                (prior,old),(latest,new)=group
+                if (latest['session_id'] not in active_ids or old['stock_code'] in active_codes
+                        or not all(new.get(k) and new[k]==old.get(k) for k in fields)
+                        or prior['attempts'] or prior['snapshot'] or prior['data_status']!='pending'
+                        or old.get('episode_id') or not new.get('episode_id')
+                        or not old.get('captured_at') or not new.get('captured_at')):continue
+                start=timestamp(new['session_start'])
+                if (now>=start or timestamp(prior['first_seen'])>=timestamp(latest['first_seen'])
+                        or not timestamp(old['captured_at'])<timestamp(new['captured_at'])<start):continue
+                # A missing or ambiguous classification is insufficient evidence.
+                # Also check the withdrawn code for offers added since its last refresh.
+                if offer_ids(old) or offer_ids(new)!={new['episode_id']}:continue
+                c.execute("""UPDATE grey_sessions SET delivery_status='superseded',
+                          reason='official_stock_code_correction',updated_at=? WHERE session_id=?""",
+                          (now.isoformat(),prior['session_id']))
+
     def rows(self):
         with self.connect() as c:rows=c.execute('SELECT * FROM grey_sessions ORDER BY due_at,session_id').fetchall()
         return [dict(r,payload=json.loads(r['payload']),snapshot=json.loads(r['snapshot']) if r['snapshot'] else None,

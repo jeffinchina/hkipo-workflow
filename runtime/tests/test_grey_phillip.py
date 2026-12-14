@@ -1,6 +1,7 @@
 """Synthetic licensed-line/official-quote contracts; no live requests."""
 from datetime import datetime,timedelta,timezone
 import json
+from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock,patch
@@ -30,7 +31,37 @@ class PhillipTests(unittest.TestCase):
         self.assertEqual(len(line['points']),27)
         self.assertEqual(line['points'][0]['time'],'2026-11-23T16:20:00+08:00')
         self.assertEqual(line['coverage']['interval_seconds'],300)
+        self.assertEqual(line['coverage']['collapsed_duplicate_count'],0)
         self.assertNotIn('bars',line)
+
+    def test_adjacent_identical_sample_retains_raw_chart_and_complete_coverage(self):
+        s,raw,f,captured=fixture()
+        data=raw['stocks'][0]['data']
+        data.insert(16,data[15].copy())
+        original=json.dumps(raw).encode()
+        page='資料來源:輝立証券 symbol:"01234.PH" Chart:{cc:"abc",k1:"def",k2:"ghi"},Timer:'.encode()
+        with tempfile.TemporaryDirectory() as tmp:
+            line=fetch_price_line(s,tmp,now=captured,fetcher=Mock(side_effect=[page,original]),
+                                  token_maker=lambda _: 'test')
+            self.assertEqual(Path(line['source_artifacts']['chart']['path']).read_bytes(),original)
+        self.assertEqual(len(line['points']),27)
+        self.assertEqual(line['coverage']['source_point_count'],28)
+        self.assertEqual(line['coverage']['collapsed_duplicate_count'],1)
+        self.assertEqual(line['points'][15]['time'],'2026-11-23T17:35:00+08:00')
+
+    def test_conflicting_nonadjacent_out_of_order_and_incomplete_repeats_are_rejected(self):
+        for case in ('different_price','nonadjacent','out_of_order','missing','different_millisecond'):
+            with self.subTest(case=case):
+                s,raw,f,captured=fixture()
+                data=raw['stocks'][0]['data']
+                data.insert(16,data[15].copy())
+                if case=='different_price':data[16][1]='11.0000001'
+                if case=='nonadjacent':data.insert(18,data.pop(16))
+                if case=='out_of_order':data[3],data[4]=data[4],data[3]
+                if case=='missing':data.pop(5)
+                if case=='different_millisecond':data[16][0]+=1
+                with self.assertRaisesRegex(GreySourceUnavailable,'conflicting_price|sampling'):
+                    parse_price_line(raw,s,captured.isoformat())
 
     def test_different_venue_missing_bucket_wrong_day_are_rejected(self):
         s,raw,f,captured=fixture();raw['stocks'][0]['s']='01234.FU'

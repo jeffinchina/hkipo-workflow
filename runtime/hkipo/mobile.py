@@ -93,10 +93,14 @@ class MobileWorkflow:
         msg['Message-ID']=mid
         text=(f"{event['issuer']}（{event['stock_code']}）\n\n{event['brief']}\n\n"
               f"来源：{event['source_url']}\n来源时间：{event['source_time']}\n首次发现：{event['first_seen']}\n"+
-              ('预计出签日写作提醒，请查看券商通知后回复。\n\n' if event.get('notification_kind')=='allotment_writing' else '请核对上述来源资料后回复。\n\n')+
-              "在手机上回复本邮件，填写以下三处即可。正文保留你的原话，系统补文末和个人二维码，只生成公众号草稿。\n\n"
-              "标题：填写标题\n正文：\n填写你想写的内容\n【正文结束】\n\n"
-              "可附最多4张PNG/JPEG新图片，每张小于5MB；无图也可回复。请勿转发后新建邮件，以免丢失股票关联。")
+              ('预计出签日写作提醒，请查看券商通知后回复。\n\n' if event.get('notification_kind')=='allotment_writing' else '请核对上述来源资料后回复。\n\n'))
+        if event.get('notification_kind')=='grey_analysis':
+            from .notices import GREY_REPLY_GUIDE
+            text+=GREY_REPLY_GUIDE+'\n'
+        else:
+            text+=("在手机上回复本邮件，填写以下三处即可。正文保留你的原话，系统补文末和个人二维码，只生成公众号草稿。\n\n"
+                   "标题：填写标题\n正文：\n填写你想写的内容\n【正文结束】\n\n"
+                   "可附最多4张PNG/JPEG新图片，每张小于5MB；无图也可回复。请勿转发后新建邮件，以免丢失股票关联。")
         if event.get('replay') is True:
             text='这是历史资料的手机回复流程验收，不是当前新股出签提醒；回复后也仅生成未发表草稿。\n\n'+text
         msg.set_content(text)
@@ -162,7 +166,8 @@ class MobileWorkflow:
                  for part in prose.split('\n\n')]}
         body=article_html(article)
         # Tables sit immediately after the author's body, before the fixed footer.
-        tables=''.join('<p style="margin:0 0 16px"><img alt="甲乙组原始分配图" src="hkipo-image:'+str(i)+'" style="width:100%;height:auto"/></p>' for i in range(len(event['images'])))
+        alt='作者配图' if event.get('notification_kind')=='grey_analysis' else '甲乙组原始分配图'
+        tables=''.join('<p style="margin:0 0 16px"><img alt="'+alt+'" src="hkipo-image:'+str(i)+'" style="width:100%;height:auto"/></p>' for i in range(len(event['images'])))
         # The canonical appended CTA is last; an author may quote the same words
         # earlier and that quote must not move tables into their paragraph.
         marker=(body.index('data-branding="article-cta"') if 'data-branding="article-cta"' in body
@@ -290,7 +295,14 @@ class MobileWorkflow:
             roots=[r[0] for r in c.execute('SELECT message_id FROM reply_reminders WHERE event_id=? ORDER BY rowid DESC LIMIT 1',(row['event_id'],))]
         msg['References']=' '.join(roots+[row['message_id']])
         msg['Subject']='【公众号草稿已更新】'+row['title']
-        msg.set_content(f"《{row['title']}》第{row['version']}版已存入公众号草稿箱，未公开发表。\n\n请在公众号草稿箱预览后发布。正文按你的原文保留，已补固定文末和个人微信二维码。\n\n要修改时可继续回复本邮件：\n标题：填写标题\n正文：\n填写完整新正文\n【正文结束】\n")
+        summary=f"《{row['title']}》第{row['version']}版已存入公众号草稿箱，未公开发表。\n\n请在公众号草稿箱预览后发布。正文按你的原文保留，已补固定文末和个人微信二维码。\n\n"
+        if row['event_id'].startswith('grey_analysis:'):
+            from .notices import GREY_REPLY_GUIDE
+            count=len(json.loads(row['attachments_json']))
+            summary+=f'本次稿件采用了 {count} 张作者配图，不含封面和二维码。\n\n'+GREY_REPLY_GUIDE+'\n'
+        else:
+            summary+="要修改时可继续回复本邮件：\n标题：填写标题\n正文：\n填写完整新正文\n【正文结束】\n"
+        msg.set_content(summary)
         with self.replies.connect() as c:
             c.execute('BEGIN IMMEDIATE')
             prior=c.execute('SELECT status FROM mobile_status_mail WHERE raw_hash=?',(raw_hash,)).fetchone()

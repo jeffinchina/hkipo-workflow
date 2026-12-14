@@ -75,7 +75,7 @@ def _headers(client, uid, max_bytes, *, date_window=None):
     return BytesParser(policy=policy.default).parsebytes(parts[0][1])
 
 
-def _proof(client, raw, sender, sent_folder, max_bytes):
+def _proof(client, raw, sender, sent_folder, max_bytes, *, exact_mime=False):
     msg = BytesParser(policy=policy.default).parsebytes(raw)
     mids = msg.get_all('Message-ID', [])
     if len(mids) != 1 or not _IDS.fullmatch(str(mids[0]).strip()) or not _identity(msg, sender):
@@ -123,6 +123,12 @@ def _proof(client, raw, sender, sent_folder, max_bytes):
                 _IDS.findall(' '.join(map(str, mirror.get_all(header, []))))):
             return False
     try:
+        if exact_mime:
+            # Grey drafts can use pictures embedded in HTML. Compare the
+            # complete MIME tree, including references, image bytes and order,
+            # even if the author text needs clarification.
+            return (all(msg.get_all(k, []) == mirror.get_all(k, []) for k in ('Date', 'Auto-Submitted'))
+                    and _reminder_content(msg) == _reminder_content(mirror))
         if _image_attachments(msg, validate=False) != _image_attachments(mirror, validate=False): return False
         if expected is None: return _author_text(msg) == _author_text(mirror)
         return expected == _submission(_author_text(mirror))
@@ -271,7 +277,7 @@ def poll_replies(store, config, *, sent_folder='Sent Messages', client_factory=N
                                'HEADER', 'References', _quoted(mid)))
         # Old accepted messages must not consume the new-body budget. Filter
         # candidates using headers before selecting a bounded, rotating page.
-        results = []; candidates = []
+        results = []; candidates = []; reply_events = {}
         for uid in sorted(ids, key=int):
             _select(client, 'INBOX')
             head = _headers(client, uid, store.max_bytes)
@@ -284,6 +290,9 @@ def poll_replies(store, config, *, sent_folder='Sent Messages', client_factory=N
             # Registered originals/verified aliases are our outbound roots,
             # never a new author reply even if a status receipt has References.
             if mid in reminders: continue
+            # A QQ rewrite of our own success mail can precede alias recovery.
+            # A real user's "Re: ..." to that receipt still passes this check.
+            if str(head.get('Subject','')).strip().startswith('【公众号草稿已更新】'): continue
             # IMAP HEADER SEARCH is a substring search. Validate exact registered
             # identities before downloading any author's private body.
             if not _thread_ids(head).intersection(reminders): continue
@@ -293,6 +302,7 @@ def poll_replies(store, config, *, sent_folder='Sent Messages', client_factory=N
                 known = c.execute('SELECT status FROM reply_messages WHERE message_id=?', (mid,)).fetchone()
             if known: continue
             candidates.append(uid)
+            reply_events[uid] = (mid, next(iter(events)), _thread_ids(head))
         # Persist a fair cursor even for missing Sent mirrors. Otherwise a page
         # of deferred phone-sync copies would permanently starve later replies.
         # UID resets are harmless: the page wraps to lower values each cycle.
@@ -308,7 +318,12 @@ def poll_replies(store, config, *, sent_folder='Sent Messages', client_factory=N
                 c.execute('INSERT INTO reply_intake_cursor VALUES(?,?) ON CONFLICT(mailbox) DO UPDATE SET last_uid=excluded.last_uid', (mailbox, int(uid)))
             _select(client, 'INBOX')
             raw = _fetch_bytes(client, uid, '(BODY.PEEK[])', store.max_bytes)
-            if not _proof(client, raw, sender, sent_folder, store.max_bytes):
+            mid, event_id, refs = reply_events[uid]
+            fetched = BytesParser(policy=policy.default).parsebytes(raw)
+            if (str(fetched.get('Message-ID', '')).strip() != mid
+                    or _thread_ids(fetched) != refs
+                    or not _proof(client, raw, sender, sent_folder, store.max_bytes,
+                                  exact_mime=event_id.startswith('grey_analysis:'))):
                 results.append({'status': 'deferred', 'reason': 'sent_copy_not_verified'}); continue
             row = store.ingest(raw, authenticated_sender=sender)
             results.append({k: row.get(k) for k in ('status', 'reason', 'event_id', 'version', 'raw_hash')})

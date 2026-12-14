@@ -14,6 +14,16 @@ from .grey_market import HK, GreyDataError, report_text, timestamp, validate_sna
 from .grey_store import GreyStore
 from .notices import NoticeBridge
 
+# Safe, fixed diagnostics distinguish a missing security from a transport
+# failure. Do not persist messages from network libraries or response bodies.
+_SAFE_SOURCE_ERRORS = frozenset({
+    'official_source_unavailable', 'official_page_unreadable', 'official_broker_mapping_changed',
+    'security_not_in_current_official_grey_list', 'official_redirect_rejected',
+    'official_quote_connection_unavailable', 'official_quote_snapshot_missing',
+    'official_quote_messages_invalid', 'official_day_quote_identity_required',
+    'phillip_day_quote_and_full_line_unavailable',
+})
+
 
 @dataclass
 class GreySettings:
@@ -58,15 +68,23 @@ class GreyService:
             if previous and (now-timestamp(previous['last_attempt'])).total_seconds()<interval:return
             c.execute('INSERT INTO grey_source_refresh(source,last_attempt) VALUES(?,?) ON CONFLICT(source) DO UPDATE SET last_attempt=excluded.last_attempt',('calendar',now.isoformat()))
         try:
-            for item in fetcher():
+            calendar=list(fetcher())
+            offers=self._offer_index() if calendar else {}
+            current=[]
+            for item in calendar:
                 # One official calendar supplies candidate dates; each venue's
                 # actual same-day quotes and series must independently confirm
                 # its session before any prices/analysis can be reported.
                 for provider in ((self.settings.provider,) if self.settings.provider else self.settings.providers):
                     candidate=dict(item,provider=provider,market='grey')
-                    episode=self._episode(candidate)
+                    episode=self._episode(candidate,offers)
                     if episode:candidate['episode_id']=episode
                     self.store.register(candidate,now)
+                    current.append(candidate)
+            # Only a complete calendar can prove the old code was withdrawn.
+            # Recheck on every refresh in case official classification arrived late.
+            self.store.reconcile_calendar_codes(current,now,
+                lambda s:{eid for _,eid in self._offer_candidates(s,offers)})
             with self.store.connect() as c:
                 c.execute("UPDATE grey_source_refresh SET last_success=?,reason=NULL WHERE source='calendar'",(now.isoformat(),))
         except Exception as error:
@@ -78,19 +96,29 @@ class GreyService:
         self.store.retain_allotment(original['event_id'],original['stock_code'],material)
         return {'status':'retained_for_grey_analysis','source_event_id':original['event_id']}
 
-    def _episode(self,session):
-        if session.get('episode_id'):return session['episode_id']
+    def _offer_index(self):
+        offers={}
         with sqlite3.connect(self.settings.official_state_db) as c:
             c.row_factory=sqlite3.Row
             try:rows=c.execute("SELECT e.payload,w.episode_id FROM worker_classifications w JOIN events e USING(event_id) WHERE w.issuer_type='common_equity' AND w.event_type='ipo_offer'").fetchall()
-            except sqlite3.OperationalError:return None
-        candidates=[]
+            except sqlite3.OperationalError:return {}
         for r in rows:
             e=json.loads(r['payload'])
-            if e.get('stock_code')!=session['stock_code']:continue
-            published=datetime.fromisoformat(e['published_at']).date()
-            delta=(datetime.fromisoformat(session['trade_date']).date()-published).days
-            if 0<=delta<=180:candidates.append((published,r['episode_id']))
+            offers.setdefault(e.get('stock_code'),[]).append((e.get('published_at'),r['episode_id']))
+        return offers
+
+    @staticmethod
+    def _offer_candidates(session,offers):
+        trade_day=datetime.fromisoformat(session['trade_date']).date()
+        candidates=[]
+        for value,eid in offers.get(session['stock_code'],()):
+            published=datetime.fromisoformat(value).date()
+            if 0<=(trade_day-published).days<=180:candidates.append((published,eid))
+        return candidates
+
+    def _episode(self,session,offers=None):
+        if session.get('episode_id'):return session['episode_id']
+        candidates=self._offer_candidates(session,self._offer_index() if offers is None else offers)
         if not candidates:return None
         latest=max(d for d,_ in candidates)
         ids={eid for d,eid in candidates if d==latest}
@@ -177,7 +205,9 @@ class GreyService:
             raw=json.dumps(snapshot,ensure_ascii=False,sort_keys=True,indent=2).encode()
             (normalized/(hashlib.sha256(raw).hexdigest()+'.json')).write_bytes(raw)
         except Exception as error:
-            self.store.record_collection(row['session_id'],reason='grey_source_'+type(error).__name__,now=max(now,self.clock()))
+            code = str(error) if isinstance(error, GreyDataError) else None
+            reason = code if code in _SAFE_SOURCE_ERRORS else type(error).__name__
+            self.store.record_collection(row['session_id'],reason='grey_source_'+reason,now=max(now,self.clock()))
 
     @staticmethod
     def report_id(row):

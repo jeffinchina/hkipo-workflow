@@ -93,12 +93,19 @@ def parse_price_line(response,session,captured_at):
     if stock.get('s')!=code+'.PH' or stock.get('i')!='5m':_bad('aastocks_phillip_symbol_or_interval')
     data=stock.get('data')
     if not isinstance(data,list):_bad('aastocks_full_chart_missing')
-    points=[]
+    points=[];previous=None
     for point in data:
         if not isinstance(point,list) or len(point)!=2 or type(point[0]) is not int:
             _bad('aastocks_price_point_invalid')
+        price=_dec(point[1])
+        # Collapse only consecutive copies at the same raw millisecond and
+        # exact price. Never sort, round, fill gaps or rewrite source evidence.
+        if previous is not None and point[0]==previous[0]:
+            if price!=previous[1]:_bad('aastocks_conflicting_price_point')
+            continue
+        previous=(point[0],price)
         t=datetime.fromtimestamp(point[0]/1000,timezone.utc).astimezone(HK)
-        points.append({'time':t.isoformat(),'price':str(_dec(point[1]))})
+        points.append({'time':t.isoformat(),'price':str(price)})
     required=[start+timedelta(seconds=300*n) for n in range(1,int((end-start).total_seconds()/300)+1)]
     if [timestamp(p['time']) for p in points]!=required:_bad('aastocks_full_session_sampling_required')
     for field in ('time','lut'):
@@ -111,6 +118,7 @@ def parse_price_line(response,session,captured_at):
         'chart_source_url':CHART+'?id='+code+'.PH','venue_symbol':code+'.PH',
         'coverage':{'complete':True,'has_more':False,'requested_start':start.isoformat(),
                     'requested_end':end.isoformat(),'interval_seconds':300,'first_bucket_start':start.isoformat(),
+                    'source_point_count':len(data),'collapsed_duplicate_count':len(data)-len(points),
                     'sampling':'official_chart_five_minute_right_edge','full_response':True},
         'source_attribution':'辉立证券行情，经AAStocks官方行情页转引',
         'captured_at':captured.isoformat(),'source_lut':stock['lut']}
