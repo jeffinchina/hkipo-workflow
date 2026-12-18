@@ -6,6 +6,48 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from .models import utcnow
 
+
+class _StateConnection(sqlite3.Connection):
+    """Finish the transaction and release the file when a with-block ends."""
+    def __exit__(self, *exc):
+        try:
+            return super().__exit__(*exc)
+        finally:
+            self.close()
+
+
+def _offers_awaiting_notice(db, enabled_since, now):
+    """Match the live discovery window without making SMTP success a prerequisite."""
+    if not enabled_since:
+        return set()
+    since = datetime.fromisoformat(enabled_since)
+    if since.tzinfo is None:
+        raise ValueError('Timezone-aware offer notice activation required')
+    hk = ZoneInfo('Asia/Hong_Kong')
+    today = now.astimezone(hk).date()
+    eligible = set()
+    for row in db.execute("""SELECT c.episode_id,e.payload FROM worker_classifications c
+            JOIN events e USING(event_id) JOIN jobs j USING(event_id)
+            WHERE e.baseline=0 AND c.event_type='ipo_offer' AND c.issuer_type='common_equity'
+            AND c.document_role IN ('announcement','prospectus')"""):
+        event = json.loads(row['payload'])
+        if event['kind'] != 'offer':
+            continue
+        try:
+            seen = datetime.fromisoformat(event['discovered_at'])
+            published = datetime.fromisoformat(event['published_at'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if (seen.tzinfo is not None and seen >= since and published.tzinfo is not None
+                and 0 <= (today - published.astimezone(hk).date()).days <= 7):
+            eligible.add(row['episode_id'])
+    # The independent notice process creates its tables on first startup.
+    if eligible and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='offer_notices'").fetchone():
+        eligible.difference_update(row['episode_id'] for row in db.execute(
+            "SELECT episode_id FROM offer_notices WHERE attempts>0 OR status='confirmed'"))
+    return eligible
+
+
 class StateStore:
     def __init__(self, dbpath):
         self.dbpath = str(dbpath)
@@ -23,11 +65,15 @@ class StateStore:
                 c.execute('ALTER TABLE sources ADD COLUMN retry_not_before TEXT')
 
     def connect(self):
-        c = sqlite3.connect(self.dbpath, timeout=30)
-        c.row_factory = sqlite3.Row
-        c.execute('PRAGMA foreign_keys=ON')
-        c.execute('PRAGMA busy_timeout=30000')
-        return c
+        c = sqlite3.connect(self.dbpath, timeout=30, factory=_StateConnection)
+        try:
+            c.row_factory = sqlite3.Row
+            c.execute('PRAGMA foreign_keys=ON')
+            c.execute('PRAGMA busy_timeout=30000')
+            return c
+        except BaseException:
+            c.close()
+            raise
 
     def _ingest(self, c, events, baseline, promote_candidates=False):
         added = []
@@ -163,22 +209,38 @@ class StateStore:
         c.execute('CREATE TABLE IF NOT EXISTS research_runs(research_id TEXT PRIMARY KEY,payload TEXT NOT NULL,status TEXT NOT NULL,updated_at TEXT NOT NULL)')
 
     def confirm_classification(self,event_id,issuer_type,event_type,document_role,episode_id,promote_candidate=False):
-        if issuer_type not in {'common_equity','etf','reit','other'} or event_type not in {'ipo_offer','ipo_allotment','ipo_exception','refinancing','preliminary','other'} or document_role not in {'announcement','prospectus','allotment','exception','other'} or not episode_id:
-            raise ValueError('Invalid explicit classification')
+        self.confirm_classifications([dict(event_id=event_id,issuer_type=issuer_type,event_type=event_type,
+                                           document_role=document_role,episode_id=episode_id)],
+                                     promote_candidates=promote_candidate)
+
+    def confirm_classifications(self,assignments,promote_candidates=False):
+        """Publish a decision and wake its documents in one SQLite transaction."""
         with self.connect() as c:
             c.execute('BEGIN IMMEDIATE');self._worker_schema(c)
-            c.execute('INSERT INTO worker_classifications VALUES(?,?,?,?,?,?) ON CONFLICT(event_id) DO UPDATE SET issuer_type=excluded.issuer_type,event_type=excluded.event_type,document_role=excluded.document_role,episode_id=excluded.episode_id,confirmed_at=excluded.confirmed_at',(event_id,issuer_type,event_type,document_role,episode_id,utcnow()))
-            c.execute("UPDATE jobs SET status='pending',reason=NULL,retry_after=NULL WHERE event_id=? AND status IN ('blocked','needs_classification','waiting_sources')",(event_id,))
-            if promote_candidate:
-                event_row=c.execute('SELECT baseline,payload FROM events WHERE event_id=?',(event_id,)).fetchone()
-                if event_row and event_row['baseline']==2:
-                    payload=json.loads(event_row['payload'])
-                    if issuer_type!='common_equity' or event_type!={'offer':'ipo_offer','allotment':'ipo_allotment','exception':'ipo_exception'}.get(payload['kind']):
-                        raise ValueError('Candidate not confirmed ordinary IPO')
-                    c.execute('UPDATE events SET baseline=0 WHERE event_id=?',(event_id,))
-                    c.execute("INSERT OR IGNORE INTO jobs(event_id,updated_at) VALUES(?,?)",(event_id,utcnow()))
+            seen=set()
+            for assignment in assignments:
+                if assignment['event_id'] in seen:
+                    raise ValueError('Duplicate document in classification')
+                seen.add(assignment['event_id'])
+                self._confirm_document(c,promote_candidates,**assignment)
+            return len(seen)
 
-    def claim_job_group(self,worker_id,lease_seconds=1800,max_attempts=3,now=None):
+    @staticmethod
+    def _confirm_document(c,promote,event_id,issuer_type,event_type,document_role,episode_id):
+        if issuer_type not in {'common_equity','etf','reit','other'} or event_type not in {'ipo_offer','ipo_allotment','ipo_exception','refinancing','preliminary','other'} or document_role not in {'announcement','prospectus','allotment','exception','other'} or not episode_id:
+            raise ValueError('Invalid explicit classification')
+        c.execute('INSERT INTO worker_classifications VALUES(?,?,?,?,?,?) ON CONFLICT(event_id) DO UPDATE SET issuer_type=excluded.issuer_type,event_type=excluded.event_type,document_role=excluded.document_role,episode_id=excluded.episode_id,confirmed_at=excluded.confirmed_at',(event_id,issuer_type,event_type,document_role,episode_id,utcnow()))
+        c.execute("UPDATE jobs SET status='pending',reason=NULL,retry_after=NULL WHERE event_id=? AND status IN ('blocked','needs_classification','waiting_sources')",(event_id,))
+        if promote:
+            event_row=c.execute('SELECT baseline,payload FROM events WHERE event_id=?',(event_id,)).fetchone()
+            if event_row and event_row['baseline']==2:
+                payload=json.loads(event_row['payload'])
+                if issuer_type!='common_equity' or event_type!={'offer':'ipo_offer','allotment':'ipo_allotment','exception':'ipo_exception'}.get(payload['kind']):
+                    raise ValueError('Candidate not confirmed ordinary IPO')
+                c.execute('UPDATE events SET baseline=0 WHERE event_id=?',(event_id,))
+                c.execute("INSERT OR IGNORE INTO jobs(event_id,updated_at) VALUES(?,?)",(event_id,utcnow()))
+
+    def claim_job_group(self,worker_id,lease_seconds=1800,max_attempts=3,now=None,offer_notice_enabled_since=None):
         """Claim one stock/kind/language group under one write lock. Fence all
         completions by an unguessable claim token. Expired groups retry finitely."""
         import uuid
@@ -189,16 +251,21 @@ class StateStore:
             # Lock waits must not consume a new lease or delay expiry recovery.
             current=now if now is not None else datetime.now(timezone.utc)
             stamp=current.astimezone(timezone.utc).isoformat();until=(current+timedelta(seconds=lease_seconds)).astimezone(timezone.utc).isoformat()
-            c.execute("UPDATE jobs SET status=CASE WHEN reason IN ('authoritative_source_unresolved','official_download_retry','official_download_rate_limited') THEN 'awaiting_source' WHEN attempts>=? THEN 'blocked' ELSE 'pending' END,reason=CASE WHEN reason IN ('authoritative_source_unresolved','official_download_retry','official_download_rate_limited') THEN reason ELSE 'lease_expired' END,claim_token=NULL,worker_id=NULL WHERE status='running' AND lease_until<=?",(max_attempts,stamp))
-            rows=c.execute("SELECT j.*,e.payload FROM jobs j JOIN events e USING(event_id) WHERE ((j.status IN ('pending','failed') AND j.attempts<?) OR j.status='awaiting_source') AND (j.retry_after IS NULL OR j.retry_after<=?) ORDER BY j.updated_at,j.event_id",(max_attempts,stamp)).fetchall()
+            c.execute("UPDATE jobs SET status=CASE WHEN reason IN ('authoritative_source_unresolved','official_download_retry','official_download_rate_limited','peer_sources_unavailable','quota_check_unavailable') THEN 'awaiting_source' WHEN attempts>=? THEN 'blocked' ELSE 'pending' END,reason=CASE WHEN reason IN ('authoritative_source_unresolved','official_download_retry','official_download_rate_limited','peer_sources_unavailable','quota_check_unavailable') THEN reason ELSE 'lease_expired' END,claim_token=NULL,worker_id=NULL WHERE status='running' AND lease_until<=?",(max_attempts,stamp))
+            rows=c.execute("SELECT j.*,e.payload FROM jobs j JOIN events e USING(event_id) WHERE ((j.status IN ('pending','failed') AND j.attempts<?) OR j.status='awaiting_source') AND (j.retry_after IS NULL OR j.retry_after<=?) ORDER BY CASE WHEN j.status='awaiting_source' THEN 2 WHEN json_extract(e.payload,'$.kind')='offer' THEN 0 ELSE 1 END,j.updated_at,j.event_id",(max_attempts,stamp)).fetchall()
             classes={r['event_id']:dict(r) for r in c.execute('SELECT * FROM worker_classifications')}
             def groupkey(e):return (e['stock_code'],e['kind'],e['language'],classes.get(e['event_id'],{}).get('episode_id',e['event_id']))
+            # One logical article can have multiple language editions. Keep
+            # the document sets separate but never write the article in parallel.
+            def article_key(key):return (key[0],key[1],key[3])
             running=c.execute("SELECT e.payload FROM jobs j JOIN events e USING(event_id) WHERE j.status='running' OR (j.status IN ('pending','failed','awaiting_source') AND j.reason IN ('quota_reserve','quota_window_exhausted','official_download_rate_limited') AND j.retry_after>?)",(stamp,)).fetchall()
-            busy={groupkey(json.loads(r['payload'])) for r in running}
+            busy={article_key(groupkey(json.loads(r['payload']))) for r in running}
+            waiting_for_notice=_offers_awaiting_notice(c,offer_notice_enabled_since,current)
             selected=None
             for row in rows:
                 e=json.loads(row['payload']);key=groupkey(e)
-                if key not in busy:selected=(key,row);break
+                if e['kind']=='offer' and key[3] in waiting_for_notice:continue
+                if article_key(key) not in busy:selected=(key,row);break
             if selected is None:return None
             key,_=selected;group={}
             waiting=c.execute("SELECT j.*,e.payload FROM jobs j JOIN events e USING(event_id) WHERE j.status IN ('waiting_sources','awaiting_source')").fetchall()
@@ -208,8 +275,9 @@ class StateStore:
             token=uuid.uuid4().hex
             for row in group.values():
                 c.execute("UPDATE jobs SET status='running',claim_token=?,worker_id=?,lease_until=?,attempts=attempts+?,updated_at=? WHERE event_id=?",(token,worker_id,until,int(row['status']!='awaiting_source'),stamp,row['event_id']))
-            all_events=[json.loads(r['payload']) for r in c.execute('SELECT payload FROM events') if (lambda e:(e['stock_code'],e['kind'],e['language'])==key[:3])(json.loads(r['payload']))]
-            classes={r['event_id']:dict(r) for r in c.execute('SELECT * FROM worker_classifications')}
+            all_events=[json.loads(r['payload']) for r in c.execute("""SELECT payload FROM events
+                WHERE json_extract(payload,'$.stock_code')=? AND json_extract(payload,'$.kind')=?
+                AND json_extract(payload,'$.language')=?""",key[:3])]
             return {'token':token,'event_ids':list(group),'events':all_events,'classifications':classes,'lease_until':until,
                     'rechecking_sources':any(r['status']=='awaiting_source' for r in group.values()),
                     'attempts':max(r['attempts']+1 for r in group.values())}
@@ -222,7 +290,34 @@ class StateStore:
             current=now if now is not None else datetime.now(timezone.utc)
             stamp=current.astimezone(timezone.utc).isoformat()
             retry=(current+timedelta(seconds=retry_seconds)).astimezone(timezone.utc).isoformat() if retry_seconds else None
-            return c.execute("UPDATE jobs SET status=?,reason=?,retry_after=?,claim_token=NULL,worker_id=NULL,lease_until=NULL,updated_at=? WHERE claim_token=? AND status='running' AND lease_until>?",(status,reason,retry,stamp,claim_token,stamp)).rowcount
+            refund=status in ('waiting_sources','needs_classification')
+            # The classifier may have committed after the claim took its
+            # snapshot. It cannot wake a running lease, so check again before
+            # parking that lease. Never revive a stale owner or unrelated hold.
+            if ((status,reason) in {
+                    ('needs_classification','issuer_event_and_document_role_unconfirmed'),
+                    ('waiting_sources','formal_announcement_and_prospectus_required')}
+                    and self._classification_ready(c,claim_token,stamp,require_pair=status=='waiting_sources')):
+                status,reason,retry='pending',None,None
+            return c.execute("UPDATE jobs SET status=?,reason=?,retry_after=?,claim_token=NULL,worker_id=NULL,lease_until=NULL,updated_at=?,attempts=MAX(0,attempts-?) WHERE claim_token=? AND status='running' AND lease_until>?",(status,reason,retry,stamp,int(refund),claim_token,stamp)).rowcount
+
+    @staticmethod
+    def _classification_ready(c,token,stamp,*,require_pair):
+        row=c.execute("""SELECT w.episode_id,w.document_role,e.payload FROM jobs j
+            JOIN worker_classifications w USING(event_id) JOIN events e USING(event_id)
+            WHERE j.claim_token=? AND j.status='running' AND j.lease_until>?
+            AND w.issuer_type='common_equity' AND w.event_type='ipo_'||json_extract(e.payload,'$.kind')
+            LIMIT 1""",(token,stamp)).fetchone()
+        if not row:return False
+        if not require_pair:return True
+        event=json.loads(row['payload'])
+        if event['kind']!='offer':return False
+        roles={r['document_role'] for r in c.execute("""SELECT w.document_role FROM worker_classifications w
+            JOIN events e USING(event_id) WHERE w.episode_id=? AND w.issuer_type='common_equity'
+            AND w.event_type='ipo_offer' AND json_extract(e.payload,'$.kind')='offer'
+            AND json_extract(e.payload,'$.stock_code')=? AND json_extract(e.payload,'$.language')=?""",
+            (row['episode_id'],event['stock_code'],event['language']))}
+        return {'announcement','prospectus'}<=roles
 
     def renew_claim(self,token,lease_seconds=1800):
         from datetime import timedelta
@@ -232,7 +327,7 @@ class StateStore:
             return bool(c.execute("UPDATE jobs SET lease_until=? WHERE claim_token=? AND status='running' AND lease_until>?",((now+timedelta(seconds=lease_seconds)).isoformat(),token,now.isoformat())).rowcount)
 
     def record_stage(self,event_ids,stage,details=None):
-        if stage not in {'first_seen','downloaded','written','blocked'}:raise ValueError('Unknown pipeline stage')
+        if stage not in {'first_seen','downloaded','classified_pdf','written','blocked'}:raise ValueError('Unknown pipeline stage')
         with self.connect() as c:
             c.execute('BEGIN IMMEDIATE');self._worker_schema(c)
             for eid in event_ids:
@@ -257,7 +352,7 @@ class StateStore:
             continuing=status in {'revision_pending','awaiting_source'}
             job_status={'revision_pending':'pending','material_only':'complete'}.get(status,status)
             retry=(datetime.fromisoformat(stamp)+timedelta(seconds=retry_seconds)).isoformat() if continuing else None
-            count=c.execute("UPDATE jobs SET status=?,reason=?,claim_token=NULL,worker_id=NULL,lease_until=NULL,retry_after=?,attempts=MAX(0,attempts-CASE WHEN reason IN ('authoritative_source_unresolved','official_download_retry','official_download_rate_limited') THEN 0 ELSE ? END),updated_at=? WHERE claim_token=? AND status='running' AND lease_until>?",(job_status,reason,retry,int(continuing),stamp,token,stamp)).rowcount
+            count=c.execute("UPDATE jobs SET status=?,reason=?,claim_token=NULL,worker_id=NULL,lease_until=NULL,retry_after=?,attempts=MAX(0,attempts-CASE WHEN reason IN ('authoritative_source_unresolved','official_download_retry','official_download_rate_limited','peer_sources_unavailable','quota_check_unavailable') THEN 0 ELSE ? END),updated_at=? WHERE claim_token=? AND status='running' AND lease_until>?",(job_status,reason,retry,int(continuing),stamp,token,stamp)).rowcount
             if not count:return 0
             logical_id=payload.get('event',{}).get('event_id')
             if status=='ready_for_delivery' and logical_id:

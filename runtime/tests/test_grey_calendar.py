@@ -5,6 +5,12 @@ from hkipo.grey_calendar import parse_calendar, CalendarSourceError, SCHEDULE_SO
 
 FIXTURE = Path(__file__).parent / 'fixtures/grey-calendar-synthetic.html'
 NOW = '2026-11-23T16:00:00+08:00'
+EMPTY_ROW = '<tr><td colspan="12" class="text-align-center"> 暫時未有新股發售。 </td></tr>'
+
+
+def empty_session_page():
+    prefix, table = FIXTURE.read_text().rsplit('<tbody>', 1)
+    return prefix + '<tbody>' + EMPTY_ROW + table[table.index('</tbody>'):]
 
 
 class GreyCalendarTests(unittest.TestCase):
@@ -69,6 +75,26 @@ class GreyCalendarTests(unittest.TestCase):
     def test_missing_table_does_not_look_like_valid_empty_day(self):
         with self.assertRaises(CalendarSourceError):
             parse_calendar('<html>Temporarily unavailable</html>', NOW)
+
+    def test_explicit_empty_session_row_and_repeated_table(self):
+        empty = empty_session_page()
+        self.assertEqual(parse_calendar(empty + empty, NOW), [])
+        with self.assertRaises(CalendarSourceError):
+            parse_calendar(empty + self.html, NOW)
+
+    def test_empty_placeholder_must_be_exact_and_alone_in_session_body(self):
+        empty = empty_session_page()
+        for bad in (empty.replace('暫時未有新股發售。', '系統維護'),
+                    empty.replace('colspan="12"', 'colspan="4"'),
+                    empty.replace('colspan="12"', 'colspan="12" rowspan="2"'),
+                    empty.replace(EMPTY_ROW, EMPTY_ROW * 2),
+                    empty.replace('輝立交易場啟動日期', '其他日期'),
+                    self.html.replace('rowspan="2"', 'colspan="12"'),
+                    self.html.replace('</tbody></table>', EMPTY_ROW + '</tbody></table>'),
+                    self.html.replace('<td>2026年12月3日</td></tr>',
+                                      '<td>2026年12月3日</td></tr>' + EMPTY_ROW)):
+            with self.subTest(page=bad[-180:]), self.assertRaises(CalendarSourceError):
+                parse_calendar(bad, NOW)
 
 
 if __name__ == '__main__':

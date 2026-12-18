@@ -102,6 +102,49 @@ class ReleaseWorkerTests(unittest.TestCase):
             with self.assertRaises(ValueError): self.prepare()
         with self.assertRaisesRegex(ValueError, 'exhausted'): self.prepare()
 
+    def test_incomplete_review_preserves_audit_without_spending_layout_attempts(self):
+        review=self.review
+        def interrupted(**kwargs):
+            raise RuntimeError(f"Codex stage {kwargs['name']} did not complete (exit 1); inspect local logs")
+        self.review=interrupted
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError,'did not complete'):
+                self.prepare(max_attempts=1)
+        interrupted_dirs=list(self.job.glob('release-preparation/*/review-unavailable-*'))
+        self.assertEqual(len(interrupted_dirs),2)
+        for path in interrupted_dirs:
+            self.assertTrue(list(path.glob('*.incomplete.json')))
+            self.assertFalse(list(path.glob('*.review.json')))
+        self.assertFalse((self.out/'visual-qa.json').exists())
+        self.assertFalse((self.job/'release.json').exists())
+        self.review=review
+        with patch('hkipo.release_worker.freeze_release') as freeze, \
+             patch('hkipo.release_worker.verify_release') as verify:
+            freeze.__wrapped__=Mock(return_value={'release':True})
+            self.assertEqual(self.prepare(max_attempts=1),{'release':True})
+        self.assertEqual([len(c['images']) for c in self.calls],[6,1])
+        verify.assert_called_once()
+
+    def test_unrecognized_runtime_failure_still_spends_attempt(self):
+        self.review=Mock(side_effect=RuntimeError('unrelated failure'))
+        with self.assertRaisesRegex(RuntimeError,'unrelated failure'):
+            self.prepare(max_attempts=1)
+        with self.assertRaisesRegex(ValueError,'exhausted'):
+            self.prepare(max_attempts=1)
+        self.assertFalse((self.out/'visual-qa.json').exists())
+
+    def test_reviewer_quota_deadline_survives_without_a_second_probe(self):
+        quota=Mock(side_effect=[{'allowed':True},RuntimeError('unexpected second probe')])
+        observation={'allowed':False,'blocking_resets_at':123456789}
+        with self.assertRaises(QuotaDeferred) as caught:
+            prepare_release(self.job,renderer=self.renderer,quota=quota,
+                            reviewer=Mock(side_effect=QuotaDeferred(observation)),max_attempts=1)
+        self.assertEqual(caught.exception.observation,observation)
+        quota.assert_called_once()
+        self.assertTrue(list(self.job.glob('release-preparation/*/quota-deferred-*')))
+        self.assertFalse(list(self.job.glob('release-preparation/*/attempt-*')))
+        self.assertFalse((self.out/'visual-qa.json').exists())
+
     def test_renderer_resolves_installed_version_after_plugin_upgrade(self):
         cache = self.job / 'documents-cache'
         for version in ('26.9.4', '26.11.2', 'nonversion'):

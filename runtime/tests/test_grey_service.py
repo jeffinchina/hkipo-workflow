@@ -108,6 +108,28 @@ class GreyServiceTests(unittest.TestCase):
         self.service.cycle(at('18:40'))
         self.assertEqual(len(self.sent),1)
 
+    def test_empty_calendar_preserves_pending_session_and_fixed_mail_after_restart(self):
+        from hkipo.grey_calendar import parse_calendar
+        from test_grey_calendar import empty_session_page
+        self.service.cycle(at('16:00'))
+        sid=self.service.store.rows()[0]['session_id']
+        service=GreyService(self.settings,self.flow,clock=lambda:at('18:40'),
+                            collector=self.service.collector,
+                            calendar_fetcher=lambda:parse_calendar(empty_session_page(),at('17:00')))
+        result=service.cycle(at('17:00'))
+        self.assertEqual(result['status'],'ok')
+        self.assertIsNone(result['calendar']['reason'])
+        self.assertEqual(result['calendar']['last_success'],at('17:00').isoformat())
+        self.assertEqual(service.store.get(sid)['delivery_status'],'pending')
+        self.assertEqual(service.store.get(sid)['due_at'],at('18:40').isoformat())
+        service.cycle(at('18:31'))
+        service.cycle(at('18:39'))
+        self.assertEqual(self.sent,[])
+        service.cycle(at('18:40'))
+        service.cycle(at('18:41'))
+        self.assertEqual(len(self.sent),1)
+        self.assertEqual(service.store.get(sid)['delivery_status'],'confirmed')
+
     def test_late_allotment_is_retained_without_a_second_mail(self):
         self.service.cycle(at('16:00'));self.service.cycle(at('18:31'));self.service.cycle(at('18:40'))
         e={'event_id':'source1','kind':'allotment','stock_code':'01234','stock_name':'示例公司',

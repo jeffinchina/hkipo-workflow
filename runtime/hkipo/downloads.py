@@ -105,6 +105,22 @@ class PDFDownloader:
             previous=old[0] if old else ''
             c.execute('INSERT INTO pdf_versions VALUES(?,?,?,?,?,?) ON CONFLICT(url,sha) DO UPDATE SET downloaded_at=excluded.downloaded_at,final_url=excluded.final_url',(url,digest,str(target),now,final,pages))
         return DownloadedPDF(url,final,str(target),digest,pages,now,bool(previous and previous!=digest),previous)
+    def recent_verified(self,url,expected_sha,*,max_age=300,now=None):
+        """Reuse only the just-classified edition, never a stale retry input."""
+        records=self.history(url)
+        if not records:return None
+        row=records[-1]
+        if row['sha']!=expected_sha:return None
+        path=self.root/(expected_sha+'.pdf')
+        try:
+            age=((now or datetime.now(timezone.utc))-datetime.fromisoformat(row['downloaded_at'])).total_seconds()
+            if not 0<=age<=max_age or path.is_symlink() or path.resolve()!=Path(row['path']):return None
+            if path.stat().st_size>self.max_bytes or hashlib.sha256(path.read_bytes()).hexdigest()!=expected_sha:return None
+            return DownloadedPDF(official_url(url),official_url(row['final_url']),str(path),expected_sha,
+                                 row['pages'],row['downloaded_at'],False)
+        except (OSError,ValueError,TypeError,DownloadError):
+            return None
+
     def history(self,url):
         with sqlite3.connect(self.db) as c:
             c.row_factory=sqlite3.Row

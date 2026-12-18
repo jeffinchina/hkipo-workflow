@@ -6,6 +6,8 @@
   "aggregate_seconds": 900,
   "max_classification_groups": 10,
   "max_worker_groups": 2,
+  "writer_processes": 2,
+  "publisher_health_path": null,
   "enable_writer": false,
   "include_gem": false,
   "allow_legacy_replay": false,
@@ -18,6 +20,7 @@
     "settings_path": "config/local.json",
     "source_mode": "text_first",
     "auto_visual_review": false,
+    "auto_peer_sources": true,
     "visual_effort": "low",
     "visual_max_batches": 100
   },

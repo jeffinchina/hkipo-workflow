@@ -60,9 +60,14 @@ class _Tables(HTMLParser):
                 colspan = int(attrs.get('colspan', '1'))
             except (TypeError, ValueError):
                 raise CalendarSourceError('Invalid broker calendar span') from None
-            if not 1 <= rowspan <= 100 or colspan != 1:
+            # PhillipMart uses a 12-column placeholder even though its session
+            # table has four columns. Validate the entire empty row in _grid.
+            empty_candidate = (self.active['name'] == 'ipo-phillipmart-calendar-items'
+                               and tag == 'td' and rowspan == 1 and colspan == 12)
+            if not 1 <= rowspan <= 100 or (colspan != 1 and not empty_candidate):
                 raise CalendarSourceError('Unsupported broker calendar span')
-            self.cell = {'text': '', 'header': tag == 'th', 'rowspan': rowspan}
+            self.cell = {'text': '', 'header': tag == 'th', 'rowspan': rowspan,
+                         'colspan': colspan}
         elif tag == 'br' and self.cell is not None:
             self.cell['text'] += ' '
 
@@ -114,6 +119,10 @@ def _grid(table, expected_headers, *, prefix=False):
         raise CalendarSourceError('Broker calendar headers changed')
     if any(c['rowspan'] != 1 for c in rows[0]):
         raise CalendarSourceError('Spanning broker calendar header')
+    if any(c['colspan'] != 1 for row in rows[1:] for c in row):
+        if len(rows) == 2 and len(rows[1]) == 1 and rows[1][0]['text'] == '暫時未有新股發售。':
+            return []
+        raise CalendarSourceError('Invalid broker calendar empty row')
     width = len(headers)
     pending = {}
     result = []

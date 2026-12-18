@@ -58,6 +58,55 @@ class IntakeTests(NoticesTests):
         self.assertEqual(self.run_schedule()[0]['status'],'needs_timetable')
         self.ready(items=[{'close_date':'2026-11-23','pricing_date':'2026-11-25'}],quote='2026-11-23 截止；2026-11-25 定价')
         self.assertEqual(self.run_schedule()[0]['status'],'needs_timetable')
+
+    def test_article_schema_string_dates_and_restart(self):
+        self.ready(items=['close_date=2026-11-23', 'pricing_date=2026-11-24'],
+                   quote='截止辦理香港公開發售申請登記 2026年11月23日\n預期定價日 2026年11月24日')
+        self.assertEqual(self.run_schedule()[0]['status'], 'scheduled')
+        self.assertEqual(self.run_schedule()[0]['status'], 'already_scheduled')
+        self.assertEqual([r['due_at'] for r in self.store.rows('episode1')],
+                         ['2026-11-24T16:30:00+08:00', '2026-11-24T17:30:00+08:00'])
+
+    def test_invalid_or_conflicting_date_items_cannot_schedule(self):
+        quote = ('截止辦理香港公開發售申請登記 2026年11月23日\n'
+                 '經紀截止 2026年11月22日\n預期定價日 2026年11月25日')
+        for items in (['close_date=2026-11-22'], ['close_date=2026-11-23', 'pricing_date=2026-11-25'],
+                      ['close_date=2026-11-23', 'close_date=2026-11-22'],
+                      ['close_date=2026-11-23', 'pricing_date=2026-11-24'],
+                      ['close_date=2026-11-23', 'pricing_date=bad']):
+            with self.subTest(items=items):
+                self.ready(items=items, quote=quote)
+                self.assertEqual(self.run_schedule()[0]['status'], 'needs_timetable')
+        self.assertEqual(self.store.rows('episode1'), [])
+
+    def _range_offer(self, timetable, quote, period='2026-11-19至2026-11-23'):
+        root = self.ready(items=[], quote=quote)
+        self.bundle['facts'][0].update(value=period, period=period)
+        self.save(root/'bundle.json', self.bundle)
+        self.manifest['documents'][0]['pages'].append(dict(pdf_page=2, text=timetable))
+        self.save(root/'sources/manifest.json', self.manifest)
+        return root
+
+    def test_range_requires_official_timetable_and_authenticated_close_quote(self):
+        timetable = '香港公開發售開始 . . . 2026年11月19日\n截止辦理香港公開發售申請登記 2026年11月23日'
+        quote = '香港公開發售將於2026年11月19日開始，至2026 年\n11 月23 日中午十二時正結束'
+        for table, text in [(timetable, '香港公開發售將於2026年11月19日開始'),
+                            (timetable.replace('截止辦理香港公開發售申請登記', '經紀截止'), quote),
+                            (timetable.replace('11月19日', '11月18日'), quote),
+                            (timetable + '\n截止辦理香港公開發售申請登記 2026年11月24日', quote)]:
+            with self.subTest(timetable=table, quote=text):
+                self._range_offer(table, text)
+                self.assertEqual(self.run_schedule()[0]['status'], 'needs_timetable')
+        root = self._range_offer(timetable, quote)
+        self.bundle['facts'][0]['value'] = '2026-11-19至2026-11-22'
+        self.save(root/'bundle.json', self.bundle)
+        self.assertEqual(self.run_schedule()[0]['status'], 'needs_timetable')
+        self.assertEqual(self.store.rows('episode1'), [])
+        self._range_offer(timetable, quote)
+        self.assertEqual(self.run_schedule()[0]['status'], 'scheduled')
+        self.assertEqual(self.run_schedule()[0]['status'], 'already_scheduled')
+        self.assertEqual([r['slot'] for r in self.store.rows('episode1')], ['16:30', '17:30'])
+        self.assertEqual(self.sent, [])
     def test_stale_changed_source_or_unquoted_date(self):
         root=self.ready(quote='日期未定')
         self.assertEqual(self.run_schedule()[0]['status'],'needs_timetable')

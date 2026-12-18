@@ -41,13 +41,19 @@ def private_write(path,data):
 def write_json(path,value):private_write(path,json.dumps(value,ensure_ascii=False,sort_keys=True,indent=2).encode())
 
 @contextmanager
-def singleton_lock(path):
+def singleton_lock(path,*,wait_seconds=0):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
     handle=path.open('a+b');os.chmod(path,0o600)
     try:
-        try:fcntl.flock(handle.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield False;return
+        deadline=time.monotonic()+wait_seconds
+        while True:
+            try:
+                fcntl.flock(handle.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic()>=deadline:
+                    yield False;return
+                time.sleep(.05)
         yield True
     finally:
         fcntl.flock(handle.fileno(),fcntl.LOCK_UN);handle.close()
@@ -167,6 +173,7 @@ class ServiceSettings:
     aggregate_seconds: float = 900
     max_classification_groups: int = 10
     max_worker_groups: int = 2
+    writer_processes: int = 1
     enable_writer: bool = False
     include_gem: bool = False
     allow_legacy_replay: bool = False
@@ -177,7 +184,10 @@ class ServiceSettings:
     grey_state_db: str|None = None
     offer_notice_config: str|None = None
     offer_notice_enabled_since: str|None = None
+    publisher_health_path: str|None = None
     def __post_init__(self):
+        if type(self.writer_processes) is not int or not 1<=self.writer_processes<=3:raise ValueError('Invalid writer process count')
+        if type(self.writer_options.get('auto_peer_sources',False)) is not bool:raise ValueError('auto_peer_sources must be boolean')
         if self.scan_seconds<1 or self.aggregate_seconds<1 or self.overlap_hours<0 or self.initial_days<1:raise ValueError('Invalid service timing')
         if not 1<=self.max_classification_groups<=100 or not 1<=self.max_worker_groups<=100:raise ValueError('Unbounded service batch')
         if self.offer_notice_config and (not self.offer_notice_enabled_since or datetime.fromisoformat(self.offer_notice_enabled_since).tzinfo is None):
@@ -215,7 +225,7 @@ class LocalService:
     def _events(self):
         with self.store.connect() as c:
             return [(json.loads(r['payload']),r['baseline']) for r in c.execute('SELECT payload,baseline FROM events')]
-    def classify_cycle(self,now=None):
+    def classify_cycle(self,now=None,*,on_offer=None):
         now=now or _now();state=self._state('classification');evidence,errors=self.archive.evidence()
         all_events=self._events();active=[e for e,b in all_events if b in (0,2) and e['kind'] in {'offer','allotment','exception'}]
         if self.settings.grey_state_db and Path(self.settings.grey_state_db).is_file():
@@ -230,19 +240,39 @@ class LocalService:
             active += [e for e,b in all_events if b==1 and e['kind']=='offer' and e['stock_code'] in current and e['event_id'] not in existing]
         # Only actual official role-linked candidates are downloaded. Preliminary,
         # routine listings and random title keywords never spend model budget.
+        # A title search can roll past an announcement before the prospectus
+        # appears. Retain only recent, observed offer links for active stocks.
+        cutoff=(now.astimezone(timezone(timedelta(hours=8))).date()-timedelta(days=7)).isoformat()
+        offer_keys={(e['stock_code'],e['url']) for e in active if e['kind']=='offer'}
+        live_keys={(x.stock_code,x.url) for x in evidence}
+        evidence=list(evidence)
+        for row in state.get('recent_offer_links',[]):
+            key=(row['stock_code'],row['url'])
+            if key in offer_keys and key not in live_keys and row['public_date']>=cutoff:
+                evidence.append(OfficialDocumentEvidence(**row))
+        state['recent_offer_links']=[asdict(x) for x in dict.fromkeys(evidence)
+            if (x.stock_code,x.url) in offer_keys and x.public_date>=cutoff and x.role in ('prospectus','announcement')]
         official_urls={x.url for x in evidence}
         unconfirmed=[e['event_id'] for e in active if e['url'] not in official_urls]
         with self.store.connect() as c:
-            for eid in unconfirmed:c.execute("UPDATE jobs SET status='needs_classification',reason='official_role_missing' WHERE event_id=? AND status='pending'",(eid,))
+            c.execute('BEGIN IMMEDIATE');self.store._worker_schema(c)
+            changed={r[0] for r in c.execute("SELECT event_id FROM jobs WHERE status='needs_classification' AND reason='classified_pdf_changed'")}
+            c.executemany("""UPDATE jobs SET status='needs_classification',reason='official_role_missing'
+                WHERE event_id=? AND status='pending' AND NOT EXISTS
+                (SELECT 1 FROM worker_classifications w WHERE w.event_id=jobs.event_id)""",((eid,) for eid in unconfirmed))
         active=[e for e in active if e['url'] in official_urls]
         groups={}
         for event in active:
             dates=sorted({x.public_date for x in evidence if x.url==event['url'] and x.stock_code==event['stock_code']})
             key=(event['stock_code'],event['language'],event['kind'],tuple(dates))
             groups.setdefault(key,[]).append(event)
-        decisions=[]
+        decisions=[];attention=[]
         processed=0
-        for key,events in sorted(groups.items()):
+        # Current formal offers take priority over historical reclassification.
+        def priority(item):
+            code,language,kind,dates=item[0]
+            return (kind=='offer', max(dates,default=''), code)
+        for key,events in sorted(groups.items(),key=priority,reverse=True):
             code,language,kind,dates=key
             material=[e for e,_ in all_events if e['stock_code']==code and e['language']==language and e['kind']==kind and any(x.url==e['url'] and x.public_date in dates for x in evidence)]
             prior_context=[]
@@ -251,9 +281,30 @@ class LocalService:
                     prior=json.loads(file.read_text())
                     if prior.get('decision')=='confirmed' and prior.get('prospectus_public_date') and prior.get('stock_code')==code:
                         prior_context.append((prior.get('episode_id'),prior.get('prospectus_public_date')))
-            identity=_hash(json.dumps({'ids':sorted(e['event_id'] for e in material),'evidence':sorted({(x.url,x.role,x.public_date,x.stock_code,x.locator) for x in evidence if x.url in {e['url'] for e in material}}), 'classifier_rules':4, 'prior_ipo_episodes':sorted(set(prior_context))},sort_keys=True).encode())
-            # Already processed input is not repeatedly downloaded every minute.
-            if identity in state['classification_inputs']:continue
+            urls={e['url'] for e in material}
+            links={(x.url,x.role,x.public_date,x.stock_code,x.locator) for x in evidence if x.url in urls}
+            paired=(kind=='offer' and {'announcement','prospectus'} <= {r[1] for r in links if r[3]==code})
+            def input_key(version):
+                return _hash(json.dumps({'ids':sorted(e['event_id'] for e in material),
+                    'evidence':sorted(links),'classifier_rules':version,
+                    'prior_ipo_episodes':sorted(set(prior_context))},sort_keys=True).encode())
+            # Rule upgrades replay unresolved pairs, never reopen an already
+            # confirmed delivery or consume the queue with single documents.
+            cache=state['classification_inputs']
+            previous=input_key(4)
+            refresh=any(e['event_id'] in changed for e in material)
+            if cache.get(previous,{}).get('decision')=='confirmed' and not refresh:continue
+            identity=input_key(5) if paired else previous
+            recent=paired and (refresh or any(d>=cutoff for d in dates))
+            cached=cache.get(identity)
+            if cached and not (refresh and cached['decision']=='confirmed'):
+                if not recent or cached['decision']=='confirmed':continue
+                # A complete formal pair must never silently disappear into
+                # the general queue of unrelated unclassified announcements.
+                if not cached.get('retry_at') or now<datetime.fromisoformat(cached['retry_at']):
+                    attention.append({'stock_code':code,'reason':cached.get('reason','offer_pair_unresolved'),
+                                      'input_sha256':identity,'retry_at':cached.get('retry_at')})
+                    continue
             if any(state['download_failures'].get(e['event_id']) and now<datetime.fromisoformat(state['download_failures'][e['event_id']]['retry_at']) for e in material):continue
             if processed>=self.settings.max_classification_groups:break
             processed+=1
@@ -292,16 +343,52 @@ class LocalService:
             # late-recovery record was published after service startup. Keep
             # baseline=2 until the precise title source promotes it (or an
             # operator explicitly authorizes historical replay elsewhere).
+            if kind=='offer' and decision['decision']=='confirmed':
+                for row in decision['audit']:
+                    if row['event_id'] in {a['event_id'] for a in decision['assignments']}:
+                        self.store.record_stage([row['event_id']],'classified_pdf',{
+                            'episode_id':decision['episode_id'],'url':row['official_evidence'][0]['url'],
+                            'sha256':row['cover']['sha256']})
             apply_classification(self.store,decision,promote_candidates=False)
-            state['classification_inputs'][identity]={'decision':decision['decision'],'at':now.isoformat()}
+            record={'decision':decision['decision'],'at':now.isoformat(),'reason':decision['reason']}
+            if recent and decision['decision']!='confirmed':
+                attempt=(cached or {}).get('attempts',0)+1
+                delay=(300,900,3600,21600)[min(attempt,4)-1]
+                record.update(attempts=attempt,retry_at=(now+timedelta(seconds=delay)).isoformat())
+                attention.append({'stock_code':code,'reason':decision['reason'],
+                                  'input_sha256':identity,'retry_at':record['retry_at']})
+            cache[identity]=record
+            if on_offer and kind=='offer' and decision['decision']=='confirmed':
+                self._persist(state,'classification')
+                on_offer()
             decisions.append({'decision':decision['decision'],'reason':decision['reason'],'input_sha256':identity})
         self._persist(state,'classification')
-        return {'decisions':decisions,'snapshot_errors':errors,'download_failures':state['download_failures']}
+        return {'decisions':decisions,'offer_attention':attention,'snapshot_errors':errors,'download_failures':state['download_failures']}
     def work_cycle(self):
         if self.worker is None and not self.settings.enable_writer:return {'status':'disabled','results':[]}
-        worker=self.worker or Worker(self.store,self.downloader,self.root/'research',self.settings.skill_paths,auto_article_kinds=self.settings.auto_article_kinds)
+        worker=self.worker or Worker(self.store,self.downloader,self.root/'research',self.settings.skill_paths,
+            auto_article_kinds=self.settings.auto_article_kinds,
+            offer_notice_enabled_since=self.settings.offer_notice_enabled_since if self.settings.offer_notice_config else None)
         results=worker.run_batch(self.settings.max_worker_groups,author_inputs=self.settings.author_inputs,**self.settings.writer_options)
         return {'status':'completed','results':results}
+    def _publisher_health(self):
+        """Read the last successful queue cycle independently of the process PID.
+
+        Never call the token endpoint or propagate private provider diagnostics.
+        """
+        if not self.settings.publisher_health_path:return None
+        try:
+            data=json.loads(Path(self.settings.publisher_health_path).read_text())
+            stamp=data.get('last_success_at')
+            if not stamp:return {'ok':False,'reason':'publisher_no_success'}
+            age=(_now()-datetime.fromisoformat(stamp)).total_seconds()
+            if age < -60 or age > 600:
+                return {'ok':False,'reason':'publisher_heartbeat_stale','last_success_at':stamp}
+            if data.get('restart_requested') or data.get('consecutive_failures',0)>=3:
+                return {'ok':False,'reason':'publisher_restarting','last_success_at':stamp}
+            return {'ok':True,'last_success_at':stamp}
+        except (OSError,ValueError,TypeError,AttributeError,OverflowError):
+            return {'ok':False,'reason':'publisher_health_unavailable'}
     def _health(self,result):
         for name,value in result.items():write_json(self.root/'health-components'/(name+'.json'),{'at':_now().isoformat(),'result':value})
         components={p.stem:json.loads(p.read_text()) for p in (self.root/'health-components').glob('*.json')}
@@ -313,15 +400,22 @@ class LocalService:
         health['pipeline_process_alive']=bool(self._process is not None and self._process.is_alive())
         with self.store.connect() as c:
             c.execute('BEGIN IMMEDIATE');self.store._worker_schema(c)
-            attention=[dict(r) for r in c.execute("SELECT j.event_id,j.status,j.reason,j.updated_at FROM jobs j WHERE j.status IN ('blocked','failed')")]
+            attention=[dict(r) for r in c.execute("""SELECT j.event_id,j.status,j.reason,j.updated_at
+                FROM jobs j JOIN events e USING(event_id) WHERE j.status IN ('blocked','failed')
+                OR (j.status='needs_classification' AND j.reason='classified_pdf_changed')
+                OR (j.status='awaiting_source' AND json_extract(e.payload,'$.kind')='offer')""")]
             recovery=[dict(r) for r in c.execute("SELECT event_id,status,reason,retry_after FROM jobs WHERE status IN ('waiting_sources','awaiting_source') OR (status='pending' AND reason IS NOT NULL AND retry_after IS NOT NULL) ORDER BY retry_after,event_id")]
             counts={r['status']:r['count'] for r in c.execute('SELECT status,COUNT(*) AS count FROM jobs GROUP BY status')}
         health['queue_counts']=counts
         health['queue_attention']=attention
         health['queue_recovery']=recovery
-        health['ok']=not health['alerts'] and not classification.get('snapshot_errors') and not health['download_failures'] and not attention and not notice.get('attention')
+        health['ok']=not health['alerts'] and not classification.get('snapshot_errors') and not classification.get('offer_attention') and not health['download_failures'] and not attention and not notice.get('attention')
+        publisher=self._publisher_health()
+        if publisher is not None:
+            health['publisher']=publisher
+            health['ok']=health['ok'] and publisher['ok']
         write_json(self.root/'health.json',health);return health
-    def cycle(self,scan=True,classify=False,work=False,now=None):
+    def cycle(self,scan=True,classify=False,work=False,now=None,*,on_offer=None):
         # Scan and pipeline have different locks, so a slow writer never owns the
         # discovery lock. Combined mode is for bounded foreground/offline runs.
         result={}
@@ -331,7 +425,7 @@ class LocalService:
                 else:result['scan']={'status':'busy'}
         if classify:
             with singleton_lock(self.root/'locks/pipeline.lock') as acquired:
-                if acquired:result['classification']=self.classify_cycle(now)
+                if acquired:result['classification']=self.classify_cycle(now,on_offer=on_offer)
                 else:result['pipeline']={'status':'busy'}
         if work:
             with singleton_lock(self.root/'locks/writer.lock') as acquired:
@@ -341,7 +435,7 @@ class LocalService:
         return result
     def dispatch_pipeline(self):
         def start(attribute,target):
-            current=getattr(self,attribute)
+            current=getattr(self,attribute,None)
             if current is not None and current.is_alive():return 'already_running'
             if current is not None:current.join(timeout=0)
             process=self.process_factory(target=target,args=(asdict(self.settings),),daemon=False)
@@ -350,8 +444,13 @@ class LocalService:
             return 'started'
 
         result={'status':start('_process',_pipeline_process)}
-        if self.settings.enable_writer:result['writer']=start('_writer_process',_writer_process)
         if self.settings.offer_notice_config:result['offer_notices']=start('_notice_process',_offer_notice_process)
+        if self.settings.enable_writer:
+            result['writer']=start('_writer_process',_writer_process)
+            if self.settings.writer_processes>1:
+                from functools import partial
+                for slot in range(1,self.settings.writer_processes):
+                    result[f'writer_{slot}']=start(f'_writer_process_{slot}',partial(_writer_process,slot=slot))
         return result
     def run_loop(self,stop,max_cycles=None,dispatch=True):
         count=0
@@ -368,18 +467,28 @@ class LocalService:
 
 def _pipeline_process(settings):
     service=LocalService(settings)
-    service.cycle(scan=False,classify=True)
+    # Only the activated watch process may send. Foreground scans and
+    # classification replays remain free of external delivery side effects.
+    callback=(lambda: _offer_notice_process(settings,wait_for_lock=True)) if service.settings.offer_notice_config else None
+    service.cycle(scan=False,classify=True,on_offer=callback)
 
 
-def _writer_process(settings):
-    LocalService(settings).cycle(scan=False,work=True)
+def _writer_process(settings,slot=0):
+    service=LocalService(settings)
+    if slot==0:
+        service.cycle(scan=False,work=True)
+        return
+    # Separate processes isolate PDF rendering. The SQLite lease is the
+    # authority for each episode, including across restarts.
+    with singleton_lock(service.root/f'locks/writer-{slot}.lock') as acquired:
+        if acquired:service._health({f'work_{slot}':service.work_cycle()})
 
 
-def _offer_notice_process(settings):
+def _offer_notice_process(settings,wait_for_lock=False):
     from .offer_notice import OfferNotices
 
     service=LocalService(settings)
-    with singleton_lock(service.root/'locks/offer-notices.lock') as acquired:
+    with singleton_lock(service.root/'locks/offer-notices.lock',wait_seconds=5 if wait_for_lock else 0) as acquired:
         if not acquired:return
         try:
             notice=OfferNotices(service.store,service.root/'classification',service.settings.offer_notice_config,

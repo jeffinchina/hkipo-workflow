@@ -132,6 +132,22 @@ class TitleExclusionTests(unittest.TestCase):
                 parse_title_json(self.altered(**change))
         self.assertEqual(title_evidence(self.altered(LONG_TEXT='上市文件 - [發售以供認購]')),[])
 
+    def test_credit_rating_exclusion_requires_precise_category_and_both_fields_empty(self):
+        category='債券及結構性產品 - [信貸評級 － 結構性產品發行人]'
+        for label in (category,category.replace('－','-')):
+            excluded=[]
+            raw=self.altered(LONG_TEXT=label)
+            self.assertEqual(parse_title_json(raw,exclusions=excluded),([],1,False))
+            self.assertEqual(excluded,[{'NEWS_ID':self.rows[0]['NEWS_ID'],
+                                        'reason':'non-IPO structured-product issuer credit rating'}])
+            self.assertEqual(title_evidence(raw),[])
+        for change in ({'STOCK_CODE':'01234'}, {'STOCK_NAME':'issuer'},
+                       {'LONG_TEXT':category+' - [發售以供認購]'},
+                       {'LONG_TEXT':'債券及結構性產品 - [信貸評級 － 其他]'},
+                       {'FILE_LINK':'https://evil.example/file.pdf'}, {'DATE_TIME':'invalid'}):
+            with self.subTest(change=change),self.assertRaisesRegex(SourceError,'NEWS_ID='+self.rows[0]['NEWS_ID']):
+                parse_title_json(self.altered(**({'LONG_TEXT':category}|change)))
+
     def test_code_less_debt_programme_circular_placeholder_keeps_equity_intake_complete(self):
         circular = dict(self.rows[0], NEWS_ID='12428058', STOCK_CODE='', STOCK_NAME='',
                         LONG_TEXT='債券及結構性產品 - [發行通函 - 債務證券發行計劃]',
@@ -253,6 +269,51 @@ class TitleRecoveryTests(unittest.TestCase):
         result=source.recover(self.start-timedelta(days=7),self.end)
         self.assertFalse(result.complete)
         self.assertEqual(self.client.get.call_count,4)
+
+    def test_stale_cutoff_recovers_contiguous_windows_without_replaying_prior_jobs(self):
+        start=self.start-timedelta(days=15)
+        rating=self.row(1,'04',STOCK_CODE='',STOCK_NAME='',
+                        LONG_TEXT='債券及結構性產品 - [信貸評級 － 結構性產品發行人]',
+                        TITLE='信貸評級展望變動')
+        old=self.row(2,12)
+        new=self.row(3,20)
+        alias=self.row(4,18,FILE_LINK=old['FILE_LINK'])
+        self.client.get.side_effect=[self.page(new,alias),self.page(old),self.page(rating)]
+        source=TitleSearchSource(self.client,page_size=2,max_records=2)
+        with tempfile.TemporaryDirectory() as root:
+            service=LocalService(ServiceSettings(root),sources=[source])
+            service.store.commit_scan(source.name,[],start.isoformat())
+            service.store.record_failure(source.name,'stale cutoff')
+            service.store.commit_scan(source.name,parse_title_json(self.page(new))[0],
+                                      self.end.isoformat(),partial=True)
+            result=service.scan_cycle(self.end)
+            self.assertTrue(result['ok'])
+            self.assertEqual(result['sources'][0]['new_events'],1)
+            self.assertEqual(result['sources'][0]['total'],4)
+            self.assertEqual(service.store.source_state(source.name)['cutoff'],self.end.isoformat())
+            self.assertFalse(service.store.alerts())
+            self.assertEqual(len(service.store.jobs()),2)
+            manifest=next(service.archive.manifests())
+            self.assertEqual(len(manifest['responses']),3)
+            self.assertIn('non-IPO structured-product issuer credit rating',manifest['parse_audit'])
+            audit=json.loads(manifest['parse_audit'])
+            self.assertTrue(audit['certified_full_range'])
+            self.assertEqual(audit['republication_aliases'][0]['NEWS_IDs'],['4','2'])
+            self.assertEqual([(p['from'],p['to']) for p in audit['partitions']],
+                             [('2026-11-14','2026-11-20'),('2026-11-07','2026-11-13'),
+                              ('2026-11-04','2026-11-06')])
+            evidence,errors=service.archive.evidence()
+            self.assertFalse(errors)
+            self.assertEqual({item.locator for item in evidence},{'NEWS_ID:2','NEWS_ID:3','NEWS_ID:4'})
+
+    def test_long_scan_rejects_invalid_middle_window_and_duplicate_ids(self):
+        start=self.start-timedelta(days=15)
+        for row,reason in ((self.row(2,15),'outside requested window'),
+                           (self.row(1,12),'overlapping NEWS_ID'),
+                           (self.row(2,12,STOCK_CODE=''),'NEWS_ID=2')):
+            self.client.get.side_effect=[self.page(self.row(1,20)),self.page(row)]
+            with self.subTest(reason=reason),self.assertRaisesRegex(SourceError,reason):
+                TitleSearchSource(self.client).fetch(start,self.end)
 
     def test_backup_runs_before_recovery_and_rate_limit_is_retained(self):
         backup=Mock()

@@ -116,15 +116,21 @@ def inspect_cover(path,expected_code):
         result['evidence'].append({'rule':rule,'pdf_page':hit[0],'quote':hit[1][0]})
     if result['reasons']:return result
     announcement=bool(re.search(r'本公告並非招股章程|Thisannouncementisnotaprospectus',short,re.I))
-    prospectus=not announcement and bool(re.search(r'重要提示|IMPORTANTNOTICE',short,re.I)) and bool(re.search(r'送呈香港公司註冊處|342C|deliveredtotheRegistrarofCompanies',short,re.I))
+    prospectus=not announcement and bool(re.search(r'重要提示|重要通知|IMPORTANTNOTICE',short,re.I)) and bool(re.search(r'送呈香港公司註冊處|342C|deliveredtotheRegistrarofCompanies',short,re.I))
     if announcement or prospectus:
-        result['evidence'].append({'rule':'front_matter_document_role','pdf_pages':list(range(1,len(pages)+1)),'observed_markers':[m[0] for m in re.finditer(r'本公告並非招股章程|Thisannouncementisnotaprospectus|重要提示|IMPORTANTNOTICE|送呈香港公司註冊處|342C|deliveredtotheRegistrarofCompanies',short,re.I)]})
+        result['evidence'].append({'rule':'front_matter_document_role','pdf_pages':list(range(1,len(pages)+1)),'observed_markers':[m[0] for m in re.finditer(r'本公告並非招股章程|Thisannouncementisnotaprospectus|重要提示|重要通知|IMPORTANTNOTICE|送呈香港公司註冊處|342C|deliveredtotheRegistrarofCompanies',short,re.I)]})
     publication_dates=[]
     for index,text in enumerate(pages,1):
         for line in text.splitlines():
-            match=re.fullmatch(r'\s*(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*',line)
+            match=re.fullmatch(r'(20\d{2})年(\d{1,2})月(\d{1,2})日(?:\((?:星期|週|周)([一二三四五六日天])\))?',compact(line))
             if match:
-                publication_dates.append(f'{match[1]}-{int(match[2]):02d}-{int(match[3]):02d}')
+                try:
+                    published=datetime(int(match[1]),int(match[2]),int(match[3])).date()
+                except ValueError:
+                    continue
+                if match[4] and match[4].replace('天','日')!='一二三四五六日'[published.weekday()]:
+                    continue
+                publication_dates.append(published.isoformat())
                 result['evidence'].append({'rule':'standalone_publication_date','pdf_page':index,'quote':line})
     result.update(pass_=True,issuer=compact(issuers[-1]),codes=sorted(set(codes)),document_role='announcement' if announcement else 'prospectus' if prospectus else 'unconfirmed',publication_dates=publication_dates)
     result['pass']=True;result.pop('pass_',None)
@@ -176,8 +182,7 @@ def classify_offer(events,pdf_paths,evidence):
 
 def apply_classification(store,decision,promote_candidates=False):
     if decision.get('decision')!='confirmed':return 0
-    for item in decision['assignments']:store.confirm_classification(**item,promote_candidate=promote_candidates)
-    return len(decision['assignments'])
+    return store.confirm_classifications(decision['assignments'],promote_candidates=promote_candidates)
 
 
 def classify_followup(event,path,evidence,confirmed_offer):

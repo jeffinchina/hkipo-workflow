@@ -8,7 +8,8 @@ import re
 import sqlite3
 from .models import canonical_url
 from .notices import NoticeBridge, make_official_event
-from .evidence import normalize_quote
+from .evidence import _sha, normalize_quote
+from .offer_notice import _CLOSING_DATE, opening_dates
 
 
 def _connect(value):
@@ -67,6 +68,47 @@ def _date_in_quote(value, quote):
     return value in quote or f'{parsed.year}年{parsed.month}月{parsed.day}日' in quote
 
 
+def _timetable_items(fact, docs):
+    """Read schema strings and older mappings. Never infer a close from prose."""
+    items = []
+    for item in fact.get('items', []):
+        if isinstance(item, str):
+            match = re.fullmatch(r'(close_date|pricing_date)=(\d{4}-\d{2}-\d{2})', item.strip())
+            if not match:
+                raise ValueError('invalid timetable item')
+            item = {match[1]: match[2]}
+        if not isinstance(item, dict) or not item.keys() & {'close_date', 'pricing_date'}:
+            raise ValueError('invalid timetable item')
+        items.append(item)
+
+    # The approved article can carry just an ISO range. In that case require
+    # both endpoints in the formal public-offer timetable, independently of
+    # the quote check below. Broker deadlines and listing dates do not qualify.
+    ranges = set()
+    for field in ('period', 'value'):
+        match = re.fullmatch(r'(\d{4}-\d{2}-\d{2})至(\d{4}-\d{2}-\d{2})', fact.get(field, ''))
+        if match:
+            ranges.add(tuple(date.fromisoformat(day) for day in match.groups()))
+    if len(ranges) > 1:
+        raise ValueError('conflicting offer periods')
+    closes = {date.fromisoformat(item['close_date']) for item in items if 'close_date' in item}
+    pages = [page['text'] for doc in docs.values() for page in doc['pages'][:16]]
+    official = {day for page in pages for day in opening_dates(page, _CLOSING_DATE)}
+    if ranges:
+        start, end = ranges.pop()
+        if start > end or (closes and closes != {end}):
+            raise ValueError('inconsistent offer period')
+        if not closes:
+            starts = {day for page in pages for day in opening_dates(page)}
+            if starts != {start} or official != {end}:
+                raise ValueError('unverified offer period')
+            items.append({'close_date': end.isoformat()})
+            closes.add(end)
+    if official and closes != official:
+        raise ValueError('conflicting official close')
+    return items
+
+
 def schedule_ready_offers(state_db, research_root, reminders, now):
     results = []
     with _connect(state_db) as db:
@@ -107,18 +149,21 @@ def schedule_ready_offers(state_db, research_root, reminders, now):
             if bundle.get('event_id')!=event['event_id'] or bundle.get('kind')!='offer':
                 raise ValueError('wrong bundle')
             manifest=_load(Path(research_root)/run['research_id']/'sources/manifest.json')
-            docs={d['document_id']:d for d in manifest['documents']}
+            sources=[s for s in event.get('source_events',[]) if s.get('kind')=='offer' and s.get('event_id') in live_ids]
+            hashes={h['sha256'] for h in event.get('source_hashes',[]) if any(h.get('url')==s.get('url') for s in sources)}
+            docs={d['document_id']:d for d in manifest['documents'] if d['sha256'] in hashes}
+            if not docs or any(_sha(d['path'])!=d['sha256'] for d in docs.values()):
+                raise ValueError('missing or changed official PDF')
             facts=[f for f in bundle['facts'] if f.get('key')=='subscription_period' and f.get('status')=='supported']
             closes=set(); pricings=set(); refs=[]
             for f in facts:
-                for item in f.get('items',[]):
+                for item in _timetable_items(f, docs):
                     for key, collection in (('close_date',closes),('pricing_date',pricings)):
                         if key not in item: continue
                         value=item[key]
                         valid=[]
                         for ref in f.get('evidence',[]):
                             d=docs[ref['document_id']]
-                            if hashlib.sha256(Path(d['path']).read_bytes()).hexdigest()!=d['sha256']: raise ValueError('changed PDF')
                             page=next(p for p in d['pages'] if p['pdf_page']==ref['pdf_page'])
                             if normalize_quote(ref['quote']) in normalize_quote(page['text']) and _date_in_quote(value,ref['quote']): valid.append((ref,d))
                         if not valid: raise ValueError('date quote absent')
@@ -126,7 +171,6 @@ def schedule_ready_offers(state_db, research_root, reminders, now):
             if len(closes)!=1 or len(pricings)>1: raise ValueError('missing or conflicting dates')
             close=next(iter(closes)); expected=reminders.calendar.next_business_day(date.fromisoformat(close))
             if pricings and next(iter(pricings))!=expected.isoformat(): raise ValueError('nonstandard timetable')
-            sources=[s for s in event.get('source_events',[]) if s.get('kind')=='offer' and s.get('event_id') in live_ids]
             if not sources or not refs or not event.get('episode_id'): raise ValueError('missing official source')
             doc_shas={d['sha256'] for _,d in refs}
             matching=[s for s in sources if any(h.get('sha256') in doc_shas and h.get('url')==s.get('url') for h in event.get('source_hashes',[]))]

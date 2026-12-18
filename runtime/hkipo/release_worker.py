@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import uuid
 import shutil
 from pathlib import Path
@@ -117,6 +118,14 @@ class WordLayoutRejected(ValueError):
     """A complete visual review found actual layout faults."""
 
 
+def review_cli_unavailable(error):
+    """Only the explicit incomplete-run signals emitted by writer.run_codex."""
+    return type(error) is RuntimeError and (
+        str(error) in {'Codex CLI unavailable', 'Writing stage timed out; saved for bounded retry'}
+        or re.fullmatch(r'Codex stage visual-[a-f0-9]{64} did not complete \(exit -?\d+\); inspect local logs',
+                        str(error)) is not None)
+
+
 def _validate(result, expected):
     from .quality import _schema
     errors = []
@@ -199,6 +208,14 @@ def prepare_release(job_dir, *, renderer=None, reviewer=None, quota=None,
             })
             if renderer is not None or len(attempts) + 1 >= max_attempts:
                 raise
+        except QuotaUnavailable:
+            # Both the outer gate and the reviewer's own gate may defer.
+            attempt.rename(work / ('quota-deferred-' + uuid.uuid4().hex))
+            raise
+        except RuntimeError as error:
+            if review_cli_unavailable(error):
+                attempt.rename(work / ('review-unavailable-' + uuid.uuid4().hex))
+            raise
 
 
 def _prepare_rendered_release(job, status, inputs, identity, work, attempt, output,
@@ -206,13 +223,6 @@ def _prepare_rendered_release(job, status, inputs, identity, work, attempt, outp
     _assert_current(job, status, inputs)
     hashes = {str(p.resolve()): _sha(p) for p in pages}
     results = []
-    def observe_quota():
-        try:
-            return quota(settings_path=settings_path)
-        except QuotaUnavailable:
-            # A live quota deferral is not a failed document repair attempt.
-            attempt.rename(work / ('quota-deferred-' + uuid.uuid4().hex))
-            raise
     for start in range(0, len(pages), 6):
         batch = pages[start:start+6]
         numbers = list(range(start+1, start+len(batch)+1))
@@ -229,15 +239,21 @@ def _prepare_rendered_release(job, status, inputs, identity, work, attempt, outp
             else:
                 shutil.copyfile(page, target)
             attached.append(target)
-        save_json(attempt / (name + '.quota-before.json'), observe_quota())
+        save_json(attempt / (name + '.quota-before.json'), quota(settings_path=settings_path))
         try:
             result = reviewer(prompt=PROMPT + json.dumps(numbers), schema=SCHEMA,
                 outdir=work / 'model-audit', name=name, model='gpt-6.1-sol', effort=effort,
                 timeout=600, images=attached, settings_path=settings_path)
-        finally:
-            save_json(attempt / (name + '.quota-after.json'), observe_quota())
+        except RuntimeError as error:
+            # Preserve the reviewer's real quota deadline. A second probe
+            # could obscure it with a network failure.
+            if review_cli_unavailable(error):
+                save_json(attempt / (name + '.incomplete.json'), {'pages': numbers, 'completed': False})
+                save_json(attempt / (name + '.quota-after.json'), quota(settings_path=settings_path))
+            raise
         save_json(attempt / (name + '.review.json'), result)
         _validate(result, numbers)
+        save_json(attempt / (name + '.quota-after.json'), quota(settings_path=settings_path))
         if any(_sha(p) != hashes[str(source.resolve())] for p, source in zip(attached, batch)):
             raise ValueError('Attached Word pages changed during review')
         _assert_current(job, status, inputs)

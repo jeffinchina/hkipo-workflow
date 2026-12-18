@@ -14,9 +14,9 @@ from .offer_article_status import current_article
 
 HONG_KONG = ZoneInfo('Asia/Hong_Kong')
 REMINDER_SLOTS = ('07:15', '08:45')
-_ROW_DATE = r'(?:\s{0,20}[（(]\d+[）)])?[\s.．…:：]{0,250}(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日'
+_ROW_DATE = r'(?:\s{0,20}[（(](?:附[註注])?\d+[）)])?[\s.．…:：]{0,250}(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日'
 _PUBLIC_OFFER = r'香港公[開开][發发]售(?:及[優优]先[發发]售)?'
-_OPENING_DATE = re.compile(r'^' + _PUBLIC_OFFER + r'[：:]?(?:開始|开始)' + _ROW_DATE, re.MULTILINE)
+_OPENING_DATE = re.compile(r'^' + _PUBLIC_OFFER + r'[：:]?(?:開始|开始)(?:時間|时间)?' + _ROW_DATE, re.MULTILINE)
 _CLOSING_DATE = re.compile(r'^截止[辦办]理(?:' + _PUBLIC_OFFER + r'|[認认][購购])?申[請请]登[記记]' + _ROW_DATE, re.MULTILINE)
 
 

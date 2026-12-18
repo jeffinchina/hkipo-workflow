@@ -9,8 +9,8 @@ import json
 from pathlib import Path
 import threading
 import uuid
-from .downloads import DownloadError
-from .quota import quota_deferral
+from .downloads import DownloadError,PDFDownloader
+from .quota import QuotaDeferred,QuotaUnavailable,quota_deferral
 
 SOURCE_RECHECK_SECONDS=900
 SOURCE_WAIT_REASON='authoritative_source_unresolved'
@@ -67,18 +67,30 @@ def supplemental_sources(root, stock_code, mapping):
     return frozen
 
 class Worker:
-    def __init__(self,store,downloader,job_root,skill_paths,writer=None,worker_id=None,lease_seconds=1800,max_attempts=3,auto_article_kinds=None):
+    def __init__(self,store,downloader,job_root,skill_paths,writer=None,worker_id=None,lease_seconds=1800,max_attempts=3,auto_article_kinds=None,offer_notice_enabled_since=None):
         self.store=store;self.downloader=downloader;self.root=Path(job_root).resolve();self.root.mkdir(parents=True,exist_ok=True)
         self.skill_paths=dict(skill_paths);self.writer=writer;self.id=worker_id or uuid.uuid4().hex
         self.lease_seconds=lease_seconds;self.max_attempts=max_attempts
+        self.offer_notice_enabled_since=offer_notice_enabled_since
         self.auto_article_kinds=set(auto_article_kinds) if auto_article_kinds is not None else {'offer','allotment','exception'}
     def _finish(self,claim,status,reason=None,retry=0):
         changed=self.store.finish_claim(claim['token'],status,reason,retry_seconds=retry)
         return {'status':status if changed else 'lease_lost','event_ids':claim['event_ids'],'reason':reason}
-    def run_one(self,author_inputs=None,supplemental_pdf_paths=None,**writer_options):
+    def _classified_hash(self,event,episode):
+        with self.store.connect() as db:
+            row=db.execute("SELECT details FROM worker_stages WHERE event_id=? AND stage='classified_pdf' ORDER BY at DESC LIMIT 1",
+                           (event['event_id'],)).fetchone()
+        if row:
+            info=json.loads(row['details'])
+            if info.get('episode_id')==episode and info.get('url')==event['url']:
+                return info['sha256']
+        return None
+
+    def run_one(self,author_inputs=None,supplemental_pdf_paths=None,auto_peer_sources=False,**writer_options):
         # Injected writer recommended for offline validation. Real writer is
         # imported/called only when this explicit method passes every local gate.
-        claim=self.store.claim_job_group(self.id,self.lease_seconds,self.max_attempts)
+        options={'offer_notice_enabled_since':self.offer_notice_enabled_since} if self.offer_notice_enabled_since else {}
+        claim=self.store.claim_job_group(self.id,self.lease_seconds,self.max_attempts,**options)
         if claim is None:return {'status':'idle'}
         owned=set(claim['event_ids']);classes=claim['classifications']
         seed=next(e for e in claim['events'] if e['event_id'] in owned)
@@ -107,11 +119,33 @@ class Worker:
         try:
             downloads=[]
             for event in sorted(selected,key=lambda e:e['event_id']):
-                download=self.downloader.download(event['url'])
+                expected_hash=self._classified_hash(event,episode) if seed['kind']=='offer' else None
+                cached=(self.downloader.recent_verified(event['url'],expected_hash)
+                        if expected_hash and isinstance(self.downloader,PDFDownloader)
+                        and not claim['rechecking_sources'] and claim['attempts']==1 else None)
+                download=cached or self.downloader.download(event['url'])
                 downloads.append((event,download))
                 self.store.record_stage([event['event_id']],'downloaded',download.to_dict())
+                if expected_hash and download.sha256!=expected_hash:
+                    return self._finish(claim,'needs_classification','classified_pdf_changed')
             identity={'stock_code':seed['stock_code'],'kind':seed['kind'],'episode_id':episode,'sources':sorted((e['event_id'],d.sha256) for e,d in downloads)}
             supplements=supplemental_sources(self.root,seed['stock_code'],supplemental_pdf_paths) if seed['kind']=='offer' else []
+            if (auto_peer_sources is True and seed['kind']=='offer' and 'offer' in self.auto_article_kinds
+                    and not supplements):
+                from .peer_sources import collect_peer_sources,PeerSourceError
+                prospectus=next((e,d) for e,d in downloads if classes[e['event_id']]['document_role']=='prospectus')
+                try:
+                    peer_paths=collect_peer_sources(self.root,prospectus[1].path,
+                        prospectus[0]['published_at'],model=writer_options.get('model'),
+                        settings_path=writer_options.get('settings_path'))
+                    if not peer_paths:raise PeerSourceError('no_verified_peer')
+                    supplements=supplemental_sources(self.root,seed['stock_code'],{seed['stock_code']:peer_paths})
+                except PeerSourceError as error:
+                    code=str(error)
+                    if not (code.startswith('peer_') and code.isascii() and code.replace('_','').isalnum() and len(code)<=64):
+                        code='peer_collection_unavailable'
+                    self.store.record_stage(claim['event_ids'],'blocked',{'safe_error':code})
+                    return self._finish(claim,'awaiting_source','peer_sources_unavailable',SOURCE_RECHECK_SECONDS)
             if supplements:identity['supplemental_sha256s']=sorted(row['sha256'] for row in supplements)
             research_id=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
             previous=self.store.research_run(research_id)
@@ -155,6 +189,17 @@ class Worker:
             self.store.record_stage(claim['event_ids'],'written',{'research_id':research_id,'status':status,'written_at':datetime.now(timezone.utc).isoformat()})
             answer.update(research_id=research_id,logical_event_id=logical_event_id,writer_result=result)
             return answer
+        except QuotaDeferred as error:
+            # Peer selection can encounter a real limit before a research ID exists.
+            wait=quota_deferral(error.observation)
+            if wait:
+                delay=max(1,int(wait['retry_at']-datetime.now(timezone.utc).timestamp())+1)
+                return self._finish(claim,'awaiting_source',wait['reason'],delay)
+            return self._finish(claim,'awaiting_source','quota_check_unavailable',SOURCE_RECHECK_SECONDS)
+        except QuotaUnavailable:
+            # A transport outage is not a failed manuscript. Check live limits
+            # again later, never infer a reset or run while access is unknown.
+            return self._finish(claim,'awaiting_source','quota_check_unavailable',SOURCE_RECHECK_SECONDS)
         except DownloadError as error:
             self.store.record_stage(claim['event_ids'],'blocked',{'safe_error':str(error)})
             if error.retry_after is not None:

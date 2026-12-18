@@ -81,6 +81,26 @@ class PublisherIPWatchTests(unittest.TestCase):
             PublisherSettings(str(self.root), str(self.root / 'bad.db'),
                               str(self.research), '/unused', ip_check_interval_seconds=True)
 
+    def test_ip_and_smtp_outages_never_delay_mail_or_reprobe_a_held_draft(self):
+        rid=self.add_job(1)
+        self.sender.email.side_effect=[{'status':'retryable'},{'status':'retryable'},
+                                       {'status':'confirmed'},{'status':'already_confirmed'}]
+        self.sender.draft.side_effect=[self.ip_block(),{'status':'confirmed'}]
+        for i,delay in enumerate((60,300,18000)):
+            if i:
+                self.watch.probe.return_value={'status':'blocked','recovered_research_ids':[]}
+                with self.publisher.store.connect() as db:
+                    db.execute('UPDATE publication_runs SET retry_at=0 WHERE research_id=?',(rid,))
+            result=self.publisher.cycle()['results'][0]
+            self.assertEqual(result['reason'],'smtp_preflight_retry' if i<2 else 'wechat_ip_whitelist_required')
+            self.assertAlmostEqual(result['retry_at']-time.time(),delay,delta=2)
+            self.sender.draft.assert_called_once()
+            self.watch.blocked.assert_called_once()
+        self.assertEqual(self.sender.email.call_count,3)
+        self.watch.probe.return_value={'status':'recovered','recovered_research_ids':[rid]}
+        self.assertEqual(self.publisher.cycle()['results'][0]['status'],'delivered')
+        self.assertEqual(self.sender.draft.call_count,2)
+
     def test_known_ip_wait_cannot_bypass_five_hours_via_draft_retry(self):
         rid = self.add_job(1)
         self.sender.draft.return_value = self.ip_block()

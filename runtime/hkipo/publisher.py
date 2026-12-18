@@ -9,13 +9,73 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
+from . import delivery
 from .delivery import Deliverer,DeliveryError
 from .draft_covers import OfferDraftCovers
 from .quota import QuotaDeferred,QuotaUnavailable,quota_deferral
-from .release_worker import prepare_release,RenderUnavailable,WordLayoutRejected
+from .release_worker import prepare_release,RenderUnavailable,WordLayoutRejected,review_cli_unavailable
 from .service import singleton_lock,write_json
 from .store import StateStore
 from .wechat_ip_watch import WeChatIPWatch
+
+
+def _error_fields(exc):
+    """Never serialize exception messages, paths, API payloads or SQL."""
+    name=type(exc).__name__
+    fields={'error_class':name if re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,63}',name) else 'Exception'}
+    if isinstance(exc,OSError) and type(exc.errno) is int:
+        fields['errno']=exc.errno
+    if isinstance(exc,sqlite3.Error):
+        code=getattr(exc,'sqlite_errorcode',None)
+        label=getattr(exc,'sqlite_errorname',None)
+        if type(code) is int:
+            fields['sqlite_errorcode']=code
+            if isinstance(label,str) and label.startswith('SQLITE_') and getattr(sqlite3,label,None)==code:
+                fields['sqlite_errorname']=label
+    return fields
+
+
+def _email_reference(report):
+    """Carry a lookup key across preparation retries, never trust a cached verdict."""
+    hold={'mail_pending_with_ip':True} if isinstance(report,dict) and report.get('mail_pending_with_ip') is True else {}
+    email=report.get('email') if isinstance(report,dict) else None
+    key=email.get('delivery_key') if isinstance(email,dict) else None
+    if isinstance(key,str) and re.fullmatch(r'[0-9a-f]{64}',key):
+        return {**hold,'email':{'delivery_key':key}}
+    return hold
+
+
+def _loop_failure(result):
+    """Identify an unusable worker, separate from queued work or API results."""
+    if result.get('status')=='busy':
+        return 'publisher_lock_busy'
+    if result.get('status')=='failed':
+        return 'publisher_cycle_failed'
+    watch=result.get('ip_whitelist',{})
+    if (result.get('status')=='monitor_failed' or watch.get('status')=='monitor_failed' or
+            any(record.get('status')=='monitor_failed' for record in watch.get('blocked',[]))):
+        return 'monitor_failed'
+    return None
+
+
+def _last_success(path):
+    """Keep the last completed queue check even if this process starts broken."""
+    try:
+        previous=json.loads(path.read_text())
+        # The previous health schema only provided the latest cycle time.
+        if 'last_success_at' in previous:
+            value=previous['last_success_at']
+        elif previous['last']['status']=='ok' and not _loop_failure(previous['last']):
+            value=previous['at']
+        else:
+            return None
+        stamp=datetime.fromisoformat(value)
+        if stamp.tzinfo is not None and stamp<=datetime.now(timezone.utc):
+            return stamp.astimezone(timezone.utc).isoformat()
+    except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError):
+        pass
+    return None
 
 
 @dataclass
@@ -68,7 +128,31 @@ class Publisher:
                 else (60,300,900,1800))
         attempt=min(previous.get('recovery_attempt',0)+1,len(delays)) if previous.get('reason')==reason else 1
         retry=datetime.now(timezone.utc).timestamp()+delays[attempt-1]
-        return self._record(row['research_id'],'deferred',{**report,'reason':reason,'recovery_attempt':attempt,'retry_at':retry},retry)
+        return self._record(row['research_id'],'deferred',{**_email_reference(previous),**report,
+            'reason':reason,'recovery_attempt':attempt,'retry_at':retry},retry)
+
+    def _confirmed_email(self,previous,release):
+        # An explicit earlier send may have targeted a different recipient list.
+        # Only resume that exact publication, with its original SMTP ledger row.
+        ref=_email_reference(previous)
+        if 'email' not in ref:return None
+        key=ref['email']['delivery_key']
+        row=self.store.delivery(key)
+        if (not row or row['event_id']!=release['event_id'] or row['channel']!='email'
+                or row['status']!='confirmed'):
+            return None
+        try:
+            receipt=json.loads(row['receipt'])
+        except (TypeError,ValueError):
+            return None
+        if not isinstance(receipt,dict) or receipt.get('smtp_accepted') is not True:
+            return None
+        frozen=delivery.verify_release(release)
+        payload={'title':frozen['article']['title'],'text':frozen['text'],'html':frozen['html'],
+                 'docx_sha256':delivery.sha(frozen['files']['article.docx'])}
+        if frozen['event_id']!=row['event_id'] or receipt.get('payload_sha256')!=delivery.fingerprint(payload):
+            return None
+        return {'status':'already_confirmed','delivery_key':key,'receipt':receipt}
 
     def _eligible(self,payload):
         event=payload.get('event',{});eid=event.get('event_id')
@@ -110,6 +194,7 @@ class Publisher:
         return resumed
 
     def cycle(self):
+        self._cycle_stage='acquire_lock'
         with singleton_lock(self.root/'.publisher.lock') as acquired:
             if not acquired:return {'status':'busy','results':[]}
             cfg=self.settings
@@ -130,18 +215,25 @@ class Publisher:
                 except Exception as exc:
                     # Keep delivery working if monitoring configuration is broken;
                     # report the bounded class without credentials or HTTP text.
-                    ip_state={'status':'monitor_failed','error_class':type(exc).__name__}
+                    ip_state={'status':'monitor_failed',**_error_fields(exc)}
+            self._cycle_stage='read_queue'
             with self.store.connect() as c:
                 rows=c.execute("SELECT r.*,p.report AS previous_report FROM research_runs r LEFT JOIN publication_runs p USING(research_id) WHERE r.status='ready_for_delivery' AND (p.status IS NULL OR (p.status='deferred' AND (p.retry_at IS NULL OR p.retry_at<=?)) OR (p.status='prepared' AND ?)) ORDER BY r.updated_at LIMIT ?",(datetime.now(timezone.utc).timestamp(),cfg.enable_deliveries,cfg.max_jobs)).fetchall()
+            self._cycle_stage='process_job'
             results=[]
             for row in rows:
                 rid=row['research_id']
+                previous={}
                 try:
                     previous=json.loads(row['previous_report']) if row['previous_report'] else {}
                     legacy_ip_wait=(previous.get('reason')=='delivery_preflight_retry' and
                                     previous.get('draft',{}).get('error')=='wechat_token_unavailable')
-                    if ((previous.get('reason')=='wechat_ip_whitelist_required' or legacy_ip_wait) and
-                            ip_state.get('status')=='blocked'):
+                    # A retryable SMTP preflight owns its own short timer. A
+                    # blocked token must not defer that mail for five hours.
+                    mail_wait=previous.get('mail_pending_with_ip') is True
+                    hold_draft=((previous.get('reason')=='wechat_ip_whitelist_required' or legacy_ip_wait or mail_wait)
+                                and ip_state.get('status') in {'blocked','monitor_failed','unhealthy'})
+                    if hold_draft and not mail_wait and previous.get('email',{}).get('status')!='retryable':
                         report={key:value for key,value in previous.items()
                                 if key not in {'reason','recovery_attempt','retry_at'}}
                         results.append(self._retry(row,'wechat_ip_whitelist_required',report))
@@ -156,7 +248,21 @@ class Publisher:
                     if (status.get('status')!='ready_for_delivery' or not status.get('request_id')
                             or payload.get('writer_result',{}).get('request_id')!=status.get('request_id')):
                         results.append(self._record(rid,'blocked',{'reason':'queued_writer_request_changed'}));continue
-                    release=self.preparer(job,settings_path=cfg.settings_path)
+                    try:
+                        release=self.preparer(job,settings_path=cfg.settings_path)
+                    except RuntimeError as exc:
+                        # Only retry known pre-delivery failures. No transport
+                        # or unverified quota window is treated as a reset.
+                        if review_cli_unavailable(exc):
+                            reason='word_review_cli_unavailable'
+                        elif type(exc) is QuotaUnavailable and str(exc) in {
+                                'Timed out reading live quota','Quota transport closed',
+                                'Quota request failed','Codex CLI is unavailable'}:
+                            reason='quota_probe_unavailable'
+                        else:
+                            raise
+                        results.append(self._retry(row,reason,_error_fields(exc)))
+                        continue
                     current=json.loads((job/'status.json').read_text())
                     if (current.get('status')!='ready_for_delivery' or current.get('request_id')!=status.get('request_id')
                             or release.get('request_id')!=status.get('request_id')):
@@ -167,10 +273,17 @@ class Publisher:
                     if not selected or selected['status']!='ready_for_delivery':
                         results.append(self._record(rid,'superseded',{'reason':'newer_research_ready'}));continue
                     if not cfg.enable_deliveries:
-                        results.append(self._record(rid,'prepared',{'release_path':str(job/'release.json'),'delivery_enabled':False}));continue
+                        results.append(self._record(rid,'prepared',{**_email_reference(previous),
+                            'release_path':str(job/'release.json'),'delivery_enabled':False}));continue
                     sender=self.deliverer or Deliverer(self.store,config_path=cfg.private_config)
-                    try:email=sender.email(release)
+                    try:email=self._confirmed_email(previous,release) or sender.email(release)
                     except DeliveryError:email={'status':'blocked','error':'email_preparation_failed'}
+                    if hold_draft:
+                        pending=email.get('status')=='retryable'
+                        report={'email':email,'draft':{'status':'retryable','error':'wechat_ip_whitelist_required'},
+                                'mail_pending_with_ip':pending,'release_path':str(job/'release.json')}
+                        results.append(self._retry(row,'smtp_preflight_retry' if pending else 'wechat_ip_whitelist_required',report))
+                        continue
                     try:
                         cover={'thumb_media_id':cfg.thumb_media_id}
                         if self.offer_covers is not None and not cfg.acceptance_mode:
@@ -180,19 +293,22 @@ class Publisher:
                         code=str(exc)
                         draft={'status':'retryable','error':code} if code.startswith('offer_cover_') else {'status':'blocked','error':'draft_preparation_failed'}
                     confirmed={'confirmed','already_confirmed'}
-                    report={'email':email,'draft':draft,'release_path':str(job/'release.json')}
+                    report={'email':email,'draft':draft,'release_path':str(job/'release.json'),'mail_pending_with_ip':False}
                     if draft.get('error')=='wechat_ip_whitelist_required' and draft.get('errcode')==40164:
                         try:
                             alert=self._ip_monitor().blocked(draft.get('required_ips',[]),
                                 research_id=rid,event_id=payload['event']['event_id'])
                         except Exception as exc:
-                            alert={'status':'monitor_failed','error_class':type(exc).__name__}
+                            alert={'status':'monitor_failed',**_error_fields(exc)}
                         report['ip_whitelist']=alert
                         ip_state.setdefault('blocked',[]).append(alert)
                     outcomes={email.get('status'),draft.get('status')}
                     if 'retryable' in outcomes:
                         draft_reason=draft.get('error','')
                         reason=draft_reason if (draft_reason.startswith('offer_cover_') or draft_reason=='wechat_ip_whitelist_required') else 'delivery_preflight_retry'
+                        if reason=='wechat_ip_whitelist_required' and email.get('status')=='retryable':
+                            reason='smtp_preflight_retry'
+                            report['mail_pending_with_ip']=True
                         results.append(self._retry(row,reason,report))
                     else:
                         results.append(self._record(rid,'delivered' if outcomes<=confirmed else 'needs_attention',report))
@@ -202,14 +318,17 @@ class Publisher:
                     results.append(self._record(rid,'needs_attention',{'reason':'word_layout_rejected'}))
                 except QuotaDeferred as exc:
                     deferred=quota_deferral(exc.observation)
-                    results.append(self._record(rid,'deferred' if deferred else 'blocked',{'reason':'quota_deferred' if deferred else 'quota_unverified_or_hard_limit','observation':exc.observation},deferred['retry_at'] if deferred else None))
+                    results.append(self._record(rid,'deferred' if deferred else 'blocked',{**_email_reference(previous),
+                        'reason':'quota_deferred' if deferred else 'quota_unverified_or_hard_limit','observation':exc.observation},
+                        deferred['retry_at'] if deferred else None))
                     break
                 except QuotaUnavailable:
                     results.append(self._record(rid,'blocked',{'reason':'quota_unverified_or_hard_limit'}));break
                 except Exception as exc:
                     # Original diagnostics stay in controller-owned QA files.
                     # Health files never contain private model/article bodies.
-                    results.append(self._record(rid,'blocked',{'reason':'release_preparation_failed','error_class':type(exc).__name__}))
+                    results.append(self._record(rid,'blocked',{'reason':'release_preparation_failed',**_error_fields(exc)}))
+            self._cycle_stage='queue_health'
             with self.store.connect() as c:
                 attention=[{'research_id':r['research_id'],'status':r['status']}
                     for r in c.execute("SELECT research_id,status FROM publication_runs WHERE status IN ('blocked','needs_attention')")]
@@ -217,20 +336,39 @@ class Publisher:
                     for r in c.execute("SELECT research_id,report,retry_at FROM publication_runs WHERE status='deferred' ORDER BY retry_at")]
             ip_unhealthy=(ip_state.get('status') not in {'idle','healthy','recovered','disabled'} or
                           any(item.get('status')=='blocked' for item in ip_state.get('blocked',[])))
+            self._cycle_stage='release_lock'
             return {'status':'needs_attention' if attention else ('recovering' if recovery or ip_unhealthy else 'ok'),
                     'ok':not attention and not ip_unhealthy,
                     'delivery_enabled':cfg.enable_deliveries,'attention':attention,'recovery':recovery,
                     'ip_whitelist':ip_state,'results':results}
 
     def run_loop(self,stop,max_cycles=None):
-        cycles=0;last=None
+        cycles=0;last=None;failures=0
+        path=self.root/'health.json'
+        last_success_at=_last_success(path)
         while not stop.is_set():
-            try:last=self.cycle()
-            except Exception:last={'status':'failed','reason':'publisher_cycle_failed'}
-            cycles+=1;write_json(self.root/'health.json',{'cycles':cycles,'last':last,
-                'at':datetime.now(timezone.utc).isoformat(),'pid':os.getpid(),
+            self._cycle_stage='cycle'
+            try:
+                last=self.cycle()
+                fault=_loop_failure(last)
+            except Exception as exc:
+                fault='publisher_cycle_failed'
+                last={'status':'failed','ok':False,'reason':'publisher_cycle_failed',
+                      'stage':self._cycle_stage,**_error_fields(exc)}
+            at=datetime.now(timezone.utc).isoformat()
+            failures=failures+1 if fault else 0
+            if not fault and last.get('status') in {'ok','recovering','needs_attention'}:
+                # A queue heartbeat does not claim delivery or token success.
+                last_success_at=at
+            # Yield to the existing KeepAlive supervisor after repeated loop
+            # failures. Job retries and IP checks use their own durable timers.
+            restart=failures>=3
+            cycles+=1;write_json(path,{'cycles':cycles,'last':last,
+                'at':at,'last_success_at':last_success_at,'failure_reason':fault,'pid':os.getpid(),
+                'consecutive_failures':failures,'restart_requested':restart,
                 'effective_config':{'queue_poll_seconds':self.settings.poll_seconds,
                                     'ip_check_interval_seconds':self.settings.ip_check_interval_seconds}})
+            if restart:return {'status':'restart_required','cycles':cycles,'last':last}
             if max_cycles is not None and cycles>=max_cycles:break
             stop.wait(self.settings.poll_seconds)
         return {'status':'stopped','cycles':cycles,'last':last}

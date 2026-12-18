@@ -168,11 +168,13 @@ def title_row_exclusion(row):
     """Identify known non-IPO rows with genuinely absent security fields."""
     if row.get('STOCK_CODE') != '' or row.get('STOCK_NAME') != '':
         return None
-    category = re.sub(r'\s+', '', unescape(str(row.get('LONG_TEXT', ''))))
+    category = re.sub(r'\s+', '', unescape(str(row.get('LONG_TEXT', '')))).replace('－', '-')
     if category == '債券及結構性產品-[上市通告-債務證券發行計劃]':
         return 'non-IPO debt issuance programme notice'
     if category == '債券及結構性產品-[發行通函-債務證券發行計劃]':
         return 'non-IPO debt issuance programme circular'
+    if category == '債券及結構性產品-[信貸評級-結構性產品發行人]':
+        return 'non-IPO structured-product issuer credit rating'
     if (category.startswith('債券及結構性產品-[') and '基礎上市文件' in category
             and any(kind in category for kind in ('牛熊證', '衍生權證'))):
         return 'non-IPO structured-product base listing document'
@@ -233,7 +235,9 @@ def _parse_title_rows(rows,ids,source,day=None):
             row_events,exclusion=parse_title_row(row,source)
         except (ValueError,TypeError,KeyError,AttributeError):
             if day is None:
-                raise TitleDataError('title-search JSON schema or counts invalid') from None
+                # Identifiers are numeric and validated by _title_rows. Never
+                # include raw issuer data, exception details or URLs in alerts.
+                raise TitleDataError(f'title-search invalid document row NEWS_ID={row_id}') from None
             invalid.append(row_id)
             continue
         if day is not None and datetime.strptime(row['DATE_TIME'],'%d/%m/%Y %H:%M').date()!=day:
@@ -281,8 +285,35 @@ class TitleSearchSource:
         self.client=client or HttpClient();self.page_size=page_size;self.max_records=max_records
         if page_size<1 or max_records<page_size:raise ValueError('Invalid pagination bounds')
     def fetch(self,start,end):
-        return self._fetch_dates(start.astimezone(self.exchange_zone).date(),
-                                 end.astimezone(self.exchange_zone).date())
+        first=start.astimezone(self.exchange_zone).date()
+        last=end.astimezone(self.exchange_zone).date()
+        span=(last-first).days+1
+        if span<=7:
+            return self._fetch_dates(first,last)
+        # A stale cutoff can outgrow the cumulative rowRange limit. Verify
+        # contiguous windows (at most four) before advancing the full cutoff.
+        # Keep the daily fallback independent if any window fails validation.
+        width=max(7,(span+3)//4)
+        parts=[];notes=[];seen=set()
+        for offset in range(0,span,width):
+            right=last-timedelta(days=offset)
+            left=max(first,right-timedelta(days=width-1))
+            part=self._fetch_dates(left,right)
+            rows,ids,_,_=_title_rows(part.responses[-1]['body'])
+            if seen.intersection(ids):
+                raise TitleDataError('title-search overlapping NEWS_ID across windows')
+            if any(not left<=datetime.strptime(row['DATE_TIME'],'%d/%m/%Y %H:%M').date()<=right
+                   for row in rows):
+                raise TitleDataError('title-search returned rows outside requested window')
+            seen.update(ids)
+            parts.append(part)
+            notes.append({'from':str(left),'to':str(right),'audit':part.evidence})
+        events,aliases=_document_observations(event for part in parts for event in part.events)
+        audit={'certified_full_range':True,'requested_days':[str(first),str(last)],
+               'partitions':notes,'republication_aliases':aliases}
+        return SourceResult(self.name,events,True,sum(part.count for part in parts),
+                            json.dumps(audit,ensure_ascii=False),
+                            [response for part in parts for response in part.responses])
 
     def recover(self,start,end):
         """Recover intact rows without crossing an unresolved gap in coverage."""
