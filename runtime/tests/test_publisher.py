@@ -11,6 +11,7 @@ from hkipo.publisher import Publisher, PublisherSettings
 from hkipo.quota import QuotaDeferred, QuotaUnavailable
 from hkipo.release_worker import RenderUnavailable
 from hkipo.service import singleton_lock
+from test_draft_covers import rotation
 
 
 class PublisherTests(unittest.TestCase):
@@ -335,6 +336,40 @@ class PublisherTests(unittest.TestCase):
                 self.sender.email.reset_mock()
                 self.publisher.cycle()
                 self.sender.email.assert_called_once()
+
+    def test_four_cover_wide_and_square_rotation_reaches_draft_through_publisher(self):
+        self.enable()
+        self.settings.offer_cover_rotation = rotation()
+        self.settings.thumb_media_id = 'legacy-default'
+        watch = Mock()
+        watch.probe.return_value = {'status': 'healthy'}
+        self.publisher = Publisher(self.settings, preparer=self.preparer, deliverer=self.sender, ip_watch=watch)
+        for number in range(1, 7):
+            self.add(number, episode_id=f'ipo-{number:05d}-2026-11-27-0123456789ab')
+        for _ in range(3):
+            self.assertEqual([r['status'] for r in self.publisher.cycle()['results']], ['delivered'] * 2)
+        self.assertEqual(self.sender.email.call_count, 6)
+        self.assertEqual([call.kwargs for call in self.sender.draft.call_args_list],
+                         [dict(rotation()[i % 4], update_existing=True) for i in range(6)])
+
+    def test_rotation_requires_four_distinct_media_with_both_validated_crops(self):
+        profiles = rotation()
+        cases = [[], profiles[:3], profiles + profiles[:1], profiles[:3] + profiles[:1], False]
+        for bad in ('', 'bad id', None):
+            cases.append([dict(profiles[0], thumb_media_id=bad)] + profiles[1:])
+        missing = rotation()
+        missing[1]['cover_info']['crop_percent_list'].pop()
+        cases.append(missing)
+        invalid = rotation()
+        invalid[2]['cover_info']['crop_percent_list'][1]['x2'] = '1.1'
+        cases.append(invalid)
+        for value in cases:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                PublisherSettings(**{**vars(self.settings), 'offer_cover_rotation': value})
+        reversed_crops = rotation()
+        reversed_crops[1]['cover_info']['crop_percent_list'].reverse()
+        cfg = PublisherSettings(**{**vars(self.settings), 'offer_cover_rotation': reversed_crops})
+        self.assertEqual(cfg.offer_cover_rotation, profiles)
 
     def test_offer_drafts_use_separate_covers_and_email_continues_when_pool_is_exhausted(self):
         self.enable();self.settings.thumb_media_id='primary-cover'

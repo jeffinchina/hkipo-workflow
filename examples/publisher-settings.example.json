@@ -10,6 +10,7 @@
   "accepted_event_ids": [],
   "thumb_media_id": null,
   "offer_cover_paths": [],
+  "offer_cover_rotation": null,
   "poll_seconds": 60,
   "ip_check_interval_seconds": 18000,
   "max_jobs": 2

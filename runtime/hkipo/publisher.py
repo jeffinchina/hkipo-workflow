@@ -12,7 +12,7 @@ import re
 import sqlite3
 from . import delivery
 from .delivery import Deliverer,DeliveryError
-from .draft_covers import OfferDraftCovers
+from .draft_covers import OfferDraftCovers, validate_offer_cover_rotation
 from .quota import QuotaDeferred,QuotaUnavailable,quota_deferral
 from .release_worker import prepare_release,RenderUnavailable,WordLayoutRejected,review_cli_unavailable
 from .service import singleton_lock,write_json
@@ -94,11 +94,13 @@ class PublisherSettings:
     ip_check_interval_seconds:int=18000
     max_jobs:int=2
     offer_cover_paths:list=field(default_factory=list)
+    offer_cover_rotation:list|None=None
     def __post_init__(self):
         for key in ('enable_deliveries','production_accepted','acceptance_mode'):
             if type(getattr(self,key)) is not bool:raise ValueError('Explicit JSON booleans required')
         if not isinstance(self.accepted_event_ids,list) or any(not isinstance(x,str) or not x for x in self.accepted_event_ids):raise ValueError('Explicit acceptance event list required')
         if not isinstance(self.offer_cover_paths,list) or any(not isinstance(path,str) or not path for path in self.offer_cover_paths):raise ValueError('Offer cover paths must be a list of local files')
+        self.offer_cover_rotation=validate_offer_cover_rotation(self.offer_cover_rotation)
         if not 1<=self.max_jobs<=10 or self.poll_seconds<15:raise ValueError('Invalid bounded publisher settings')
         if (type(self.ip_check_interval_seconds) is not int or
                 not 1<=self.ip_check_interval_seconds<=18000):
@@ -112,7 +114,8 @@ class Publisher:
         self.store=StateStore(settings.state_db)
         self.preparer=preparer or prepare_release;self.deliverer=deliverer
         self.ip_watch=ip_watch
-        self.offer_covers=OfferDraftCovers(self.store,settings.offer_cover_paths) if settings.offer_cover_paths else None
+        self.offer_covers=(OfferDraftCovers(self.store,settings.offer_cover_paths,rotation=settings.offer_cover_rotation)
+                           if settings.offer_cover_paths or settings.offer_cover_rotation is not None else None)
         with self.store.connect() as c:
             c.execute('BEGIN IMMEDIATE');self.store._worker_schema(c)
             c.execute('CREATE TABLE IF NOT EXISTS publication_runs(research_id TEXT PRIMARY KEY,status TEXT NOT NULL,report TEXT NOT NULL,retry_at REAL)')
