@@ -94,6 +94,26 @@ class GreyIssueTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         self.assertFalse(self.wechat.calls)
 
+    def test_configured_issue_recipients_share_alert_only_without_reply_privileges(self):
+        data = json.loads(self.cfg.read_text())
+        addresses = [DEFAULT_RECIPIENT, 'reader@example.test']
+        data['email']['recipients'] = addresses + [addresses[1].upper()]
+        self.cfg.write_text(json.dumps(data))
+        with self.assertRaises(ValueError):
+            self.cycle(grey_issues_use_recipients='true')
+        mail = self.reply()
+        self.cycle(mail, grey_issues_use_recipients=True)
+        self.cycle(mail, self.reply('other', sender=addresses[1]), grey_issues_use_recipients=True)
+        self.assertEqual(len(self.sent), 1)
+        msg, target = self.sent[0]
+        self.assertEqual(target, addresses)
+        self.assertEqual([a.addr_spec for a in msg['To'].addresses], addresses)
+        self.assertEqual(str(msg['From']), DEFAULT_RECIPIENT)
+        self.assertNotIn('私密内容', msg.get_content())
+        self.assertNotIn('In-Reply-To', msg)
+        self.assertNotIn(addresses[1], self.store.allowed)
+        self.assertFalse(self.wechat.calls)
+
     def test_image_mismatch_explains_complete_resubmission(self):
         self.cycle(self.reply(text='标题：样例\n配图：1\n作者正文'))
         body = self.sent[0][0].get_content()

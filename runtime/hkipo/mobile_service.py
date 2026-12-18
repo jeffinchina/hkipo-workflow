@@ -37,8 +37,9 @@ class MobileSettings:
     grey_settings:str|None=None
     notify_grey_failures:bool=True
     grey_covers:dict=field(default_factory=dict)
+    grey_issues_use_recipients:bool=False
     def __post_init__(self):
-        if any(type(getattr(self,k)) is not bool for k in ('enable_deliveries','acceptance_mode','table_cover_authorized','notify_grey_failures')):
+        if any(type(getattr(self,k)) is not bool for k in ('enable_deliveries','acceptance_mode','table_cover_authorized','notify_grey_failures','grey_issues_use_recipients')):
             raise ValueError('Delivery switches must be JSON booleans')
         if (not isinstance(self.accepted_event_ids,list) or
                 any(not isinstance(e,str) or not e for e in self.accepted_event_ids)):
@@ -88,7 +89,8 @@ class MobileService:
                 # Fixed-deadline reminders run before slower mailbox reads.
                 grey_result=grey.cycle()
             # Receive only registered reminders; no inbox-wide content reads.
-            issues=(GreyReplyIssues(flow) if settings.enable_deliveries and not settings.acceptance_mode
+            issues=(GreyReplyIssues(flow,use_recipients=settings.grey_issues_use_recipients)
+                    if settings.enable_deliveries and not settings.acceptance_mode
                     and settings.notify_grey_failures else None)
             try:
                 incoming=self.poller(replies,config.get('email',{}))

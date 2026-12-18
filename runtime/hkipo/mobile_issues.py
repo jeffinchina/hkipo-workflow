@@ -4,7 +4,7 @@ from email.message import EmailMessage
 from email.parser import BytesHeaderParser
 import json
 
-from .delivery import BeforeArticleDelivery, email_recipients
+from .delivery import BeforeArticleDelivery, email_recipients, recipient_header, recipient_target
 
 
 _INPUT = {
@@ -54,8 +54,9 @@ def _guidance(status, reason):
 class GreyReplyIssues:
     """Enroll only fresh poll results. Existing replies are never backfilled."""
 
-    def __init__(self, flow):
+    def __init__(self, flow, *, use_recipients=False):
         self.flow = flow
+        self.use_recipients = use_recipients is True
         with flow.replies.connect() as db:
             db.execute('''CREATE TABLE IF NOT EXISTS mobile_grey_issues(
                 raw_hash TEXT PRIMARY KEY, status TEXT NOT NULL, message_id TEXT UNIQUE)''')
@@ -102,6 +103,7 @@ class GreyReplyIssues:
         if author.casefold() not in self.flow.replies.allowed:
             return None
         author = email_recipients(cfg, author)[0]
+        recipients = email_recipients(cfg) if self.use_recipients else [author]
         with self.flow.replies.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute("""SELECT m.status,m.reason,e.payload FROM mobile_grey_issues i
@@ -123,7 +125,8 @@ class GreyReplyIssues:
             # No reply headers or thread registration. Even a rewritten ID
             # cannot make our own alert a new submission in the same mailbox.
             msg = EmailMessage(policy=policy.SMTP)
-            msg['From'] = msg['To'] = author
+            msg['From'] = author
+            msg['To'] = recipient_header(recipients)
             msg['Auto-Submitted'] = 'auto-generated'
             msg['Message-ID'] = f'<hkipo-grey-issue-{raw}@local.invalid>'
             msg['Subject'] = '【暗盘草稿待处理】' + event['stock_code']
@@ -131,7 +134,7 @@ class GreyReplyIssues:
             db.execute("UPDATE mobile_grey_issues SET status='unknown',message_id=? WHERE raw_hash=?",
                        (str(msg['Message-ID']), raw))
         try:
-            receipt = self.flow.smtp_sender(cfg, msg, author)
+            receipt = self.flow.smtp_sender(cfg, msg, recipient_target(recipients))
             if receipt.get('smtp_accepted') is not True or receipt.get('message_id') != msg['Message-ID']:
                 return 'needs_reconciliation'
             outcome = 'confirmed'

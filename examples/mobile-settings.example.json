@@ -3,6 +3,7 @@
   "private_config": "private/config.json",
   "template_approval": "private/approved-template.json",
   "enable_deliveries": false,
+  "grey_issues_use_recipients": false,
   "acceptance_mode": false,
   "accepted_event_ids": [],
   "thumb_media_id": null,
