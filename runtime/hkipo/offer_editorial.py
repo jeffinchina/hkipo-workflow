@@ -7,6 +7,13 @@ from .contracts import CORE_FIELDS
 SECTIONS=['一、基本情况','二、财务情况','三、发行情况','四、估值分析','五、最后总结']
 FIELDS=['申购时间','发行价格','每手股数','入场费','发行数量','市值','绿鞋','发行方案','保荐人','基石']
 HOOK_MAX_CHARACTERS = 45
+FINANCIAL_CURRENCY_OPENINGS = {'CNY': '以下金额均为人民币。', 'HKD': '以下金额均为港币。'}
+_CURRENCY_CODES = {
+    'CNY': 'CNY', 'RMB': 'CNY', '人民币': 'CNY', '人民幣': 'CNY',
+    'HKD': 'HKD', 'HK$': 'HKD', '港币': 'HKD', '港幣': 'HKD', '港元': 'HKD',
+}
+_MONEY_UNITS = {'元', '千元', '万元', '百万元', '亿元', 'amount', 'million', 'billion', 'per_share', 'per_lot'}
+_CURRENCY_LABEL = re.compile(r'人民[币幣]|港[币幣元]|美[元金]|欧元|[¥￥$]|(?<![a-z])(?:RMB|CNY|HKD|USD|EUR)(?![a-z])', re.I)
 RATING = re.compile(r'(?<![\d.])(?P<score>10(?:\.0)?|[0-9](?:\.[0-9])?)\s*(?:分|[/／]\s*10(?:\s*分)?)(?![\d.])')
 
 
@@ -29,12 +36,13 @@ READER_POLICY = '''
 基本情况的开头按「公司全称、成立年份、总部所在地、主要业务或产品」排列。首句写出公司全称、成立年份和总部，再介绍业务。
 成立年份与总部所在地分别留有正式原文事实及引文；经营创立年份、法律注册年份和改制年份须区分，总部不可拿注册地址代替。资料尚未确认时继续补源，不能为凑句式猜测。
 五个章节标题逐字使用「一、基本情况」「二、财务情况」「三、发行情况」「四、估值分析」「五、最后总结」，不要省略编号。
-五节之前只放一个hook：一句短引言，目标15—30字，去空白后最多45字，只点一个最值得关注、有话题或争议的点，可轻微调侃；不堆逗号硬塞多点，不复述基本情况。
+五节之前只放一个单行 hook，草稿摘要照录这句短引言及原标点，目标15—30字，去空白后最多45字，只点一个最值得关注、有话题或争议的点，可轻微调侃；不堆逗号硬塞多点，不复述基本情况。
 基本情况默认一个自然段，身份之后直接用普通话解释业务和用途，不先堆术语再另起一段重复解释。
 财务按营收/未调整利润列年度短行，再接一个最新一期和全年盈亏预期的短段；其他指标只选最影响判断的一项，必要时再补一句。
-历史年度短行只写「2023年：…」这样的年份标签，不写「财年」或跨年简称；具体年份由引用事实的真实完整期间确定，不固定某组三年。自然年直接用该年，非自然年度按实际起始年标记，并在财务开头简短说明起止月日和「年份按起始年标记」，例如「按4月1日至次年3月31日统计，年份按起始年标记」。不能把所有年份机械减一，也不能把跨年数据冒称自然年；facts.period、原始年键和数值保持真实原文口径。
+历史年度短行只写「2023年：…」这样的年份标签，不写「财年」或跨年简称；具体年份由引用事实的真实完整期间确定，不固定某组三年。自然年直接用该年，非自然年度按实际起始年标记，并在币种句的下一段简短说明起止月日和「年份按起始年标记」，例如「按4月1日至次年3月31日统计，年份按起始年标记」。不能把所有年份机械减一，也不能把跨年数据冒称自然年；facts.period、原始年键和数值保持真实原文口径。
 当前及最新一期数据放在历史年度行后的同一个短段，写清实际起止月份；只有原文真实披露全年展望时才写，并保留其实际年度窗口，跨至次年的展望不能写成当年自然年预期。没有披露就省略，不虚构全年数值或趋势。
-同币种在财务开头说明一次，年度各行不重复币种。默认不另列经调整利润，不主动加入实际与调整后指标的通用讨论；只有本篇实际使用该指标作估值或盈利质量比较时，才写必要数值和一句口径区别。
+「二、财务情况」标题后的第一个 block 必须是独立 paragraph，fact_ids 引用有正式报表证据的 financials 事实。按 financials.currency 逐字写「以下金额均为人民币。」（CNY）或「以下金额均为港币。」（HKD），含句末中文句号。不要改写、加前后缀、并入其他说明或在小标题、金额行重复币种。跨年统计期间另起下一段说明。发行价和估值币种不得代替报表币种。财务节每笔金额都要有一致的币种证据，缺失、混币或其他币种须核实和补源，不得猜测或直接改币种标签。
+默认不另列经调整利润，不主动加入实际与调整后指标的通用讨论；只有本篇实际使用该指标作估值或盈利质量比较时，才写必要数值和一句口径区别。
 利润原因、现金流、赎回负债重分类等均完整核验，但不逐项复述；只有省略会实质误导本篇盈利判断才写一句主因。相同判断不跨财务、估值和总结重复解释。
 陌生业务缩写首次用普通话说明实际产品或用途，能不用就不用。
 发行情况保留十项，一项一行，各行末尾不用中文句号或英文句点。申购时间通常只写起止日期，影响读者操作的特殊时点才补。发行数量只写初始香港公开发售手数。
@@ -48,9 +56,28 @@ READER_POLICY = '''
 绿鞋结论核实后只写「有」或「无」；基石核实后写「无」或「有，机构名称，合计认购约X%」，必要价格口径用短括注。完整适用条件、名单、分母在底稿核验。
 「无」须有正式来源支持确实不存在。未核实或未披露的事实保持相应状态，资料缺口继续后台补源。
 独立核验不得读作者自评通过结论；全部事实和数字要准确，表达简洁不降低底稿核验要求。
-最后总结先列3—4个编号短条，再以一个rating角色段落给出一句综合点评和十分制建议评分。评分是编辑观点，不是PDF事实或情绪评分；有作者当次明确分数时优先采用，未给时可拟建议分数，不得伪造作者已给分或仓位。author_inputs_used只记真实授权/输入。rating段除评分外不夹带其他数字事实。评分之后可接一句有当次依据的市场提示，无依据则省略。
+「五、最后总结」只写三个编号短段，依次以 1.、2.、3. 开头。每段用 opinion 或 paragraph，fact_ids 填下列 key 对应的实际事实 id，并补足具体判断所用的其他事实或计算。用自然口语讲清具体得失，不能只写标签、照抄字段或复读数字。
+1. 概念题材与赛道。把最有辨识度的题材落到实际产品、客户或用途，点评在这个细分赛道的机会或限制。引用 business。
+2. 财务基本面。用营收、实际盈亏、毛利、回款或现金流等关键变化，说清增长或盈利质量。引用 financials。
+3. 发行结构。在同一点内写明绿鞋、基石、香港公开发售初始货量和保荐人，合起来点评对本次打新的影响。引用 over_allotment、cornerstones、hong_kong_offer_shares、sponsors。没有的安排须有依据，未披露与没有分开。不得暗示保荐人、基石或绿鞋保证表现。
+独立复核逐点核对实际观点、顺序、发行四项和事实依据，漏项或只列名词须退修。三点之后只用一个 rating 段，以一句话权衡上述得失并给十分制建议评分，不加第四点或另附市场提示。评分是编辑观点，有作者当次明确分数时优先采用，未给时可拟建议分数，不得伪造作者已给分或仓位。author_inputs_used 只记真实授权或输入。rating 段除评分外不夹带其他数字事实。
 正文bundle不手写点赞引流、标准风险提示或二维码；由统一渲染器追加一次。signature角色可保留署名，不能因此重复文末模块。
 '''
+
+
+def offer_digest(blocks):
+    """The single visible introduction is also the private draft digest."""
+    visible = [b for b in blocks if b['text'].strip()]
+    if (len(visible) < 2 or visible[0]['role'] != 'hook'
+            or visible[1]['role'] != 'heading' or visible[1]['text'].strip() != SECTIONS[0]
+            or sum(b['role'] == 'hook' for b in blocks) != 1):
+        raise ValueError('editorial: exactly one short hook before first section')
+    hook = visible[0]['text'].strip()
+    if (len(hook.splitlines()) != 1 or len(hook) > 120
+            or len(re.sub(r'\s+', '', hook)) > HOOK_MAX_CHARACTERS
+            or len(re.findall(r'[^。！？!?]+(?:[。！？!?]+|$)', hook)) != 1):
+        raise ValueError('editorial: hook must be one sentence on one line and at most 45 non-whitespace characters')
+    return hook
 
 
 def basic_information_issues(blocks, facts):
@@ -115,6 +142,46 @@ def _complete_annual_period(period):
     return None
 
 
+def financial_currency_issues(blocks, bundle):
+    """Check only the financial section. Never infer currency from offer pricing."""
+    opening = blocks[0] if blocks else {}
+    errors = []
+    valid_form = opening.get('role') == 'paragraph' and opening.get('text') in FINANCIAL_CURRENCY_OPENINGS.values()
+    if not valid_form:
+        errors.append('editorial: first financial paragraph must be exactly 以下金额均为人民币。 or 以下金额均为港币。')
+    index = next((f for f in bundle['facts'] if f['key'] == 'financials'), {})
+    code = _CURRENCY_CODES.get(index.get('currency', '').strip().upper())
+    if (index.get('status') != 'supported' or not code or not index.get('id')
+            or index['id'] not in opening.get('fact_ids', [])):
+        errors.append('editorial: currency paragraph must cite supported financials with verified CNY or HKD currency')
+    elif valid_form and opening.get('text') != FINANCIAL_CURRENCY_OPENINGS[code]:
+        errors.append('editorial: financial currency must match financials.currency; use ' + FINANCIAL_CURRENCY_OPENINGS[code])
+
+    # Keep disclosure of genuine FX exposure distinct from a second currency
+    # label. A price, valuation or other unreferenced fact is outside this check.
+    for block in blocks[1:]:
+        text = re.sub(r'\s+', '', block['text'])
+        if not _CURRENCY_LABEL.search(text):
+            continue
+        # A reference to exchange rates in prose is not another unit label.
+        labelled = _CURRENCY_LABEL.sub('¤', text)
+        if (block['role'] == 'heading' or _ANNUAL_LINE.match(text)
+                or re.search(r'金额|金額|币种|幣種|货币|貨幣|单位|單位|计价|計價|列示|计量|計量', text)
+                or re.search(r'[按以为用]¤(?:计|表|算|[。；，]|$)|¤(?:约|合计)?\d|\d[千万元亿]*¤|[（(]¤[）)]|^¤[。.]?$', labelled)):
+            errors.append('editorial: state currency once; remove repeated labels in financial headings and rows')
+            break
+    amounts = {f['id']: f for f in bundle['facts'] if f.get('id') and f.get('status') == 'supported'}
+    # Use the displayed calculation's currency. The arithmetic gate verifies
+    # its inputs and FX direction independently.
+    amounts.update({c['id']: c for c in bundle.get('calculations', [])})
+    for fid in sorted({fid for b in blocks for fid in b.get('fact_ids', [])}):
+        row = amounts.get(fid, {})
+        currency = row.get('currency', '').strip().upper()
+        if (currency or row.get('unit') in _MONEY_UNITS) and (not code or _CURRENCY_CODES.get(currency) != code):
+            errors.append('editorial: financial amounts require one verified reporting currency; recheck sources for ' + fid)
+    return errors
+
+
 def financial_year_issues(blocks, bundle):
     """Check annual display rows only; recent prose and valuation stay separate.
 
@@ -163,13 +230,57 @@ def financial_year_issues(blocks, bundle):
             if (start.month, start.day, end.month, end.day) != (1, 1, 12, 31):
                 noncalendar.add((start.month, start.day, end.month, end.day,
                                  end.day == monthrange(end.year, end.month)[1]))
-    prefix = re.sub(r'\s+', '', '\n'.join(b['text'] for b in blocks[:first_row])) if first_row is not None else ''
+    # The period note follows the standalone currency sentence, before 营收.
+    prefix = (re.sub(r'\s+', '', blocks[1]['text']) if first_row is not None
+              and first_row > 1 and blocks[1]['role'] == 'paragraph' else '')
     for start_month, start_day, end_month, end_day, month_end in noncalendar:
         start_text = rf'0?{start_month}月0?{start_day}日'
         end_text = rf'0?{end_month}月(?:0?{end_day}日|末|底)' if month_end else rf'0?{end_month}月0?{end_day}日'
         if '起始年' not in prefix or not re.search(start_text + r'.{0,60}' + end_text, prefix):
-            errors.append('editorial: noncalendar annual rows need an opening explanation of the actual month/day window and starting-year labels')
+            errors.append('editorial: noncalendar annual rows need the month/day window and starting-year labels in the paragraph immediately after the currency')
     return errors
+
+
+_SUMMARY_SOURCES = (
+    ('business',),
+    ('financials',),
+    ('over_allotment', 'cornerstones', 'hong_kong_offer_shares', 'sponsors'),
+)
+_ISSUANCE_TOPICS = {
+    '绿鞋': r'绿鞋|超额配售',
+    '基石': r'基石',
+    '公开货量': r'货量|公开(?:发售|发行|认购|部分|申购)|香港发售|散户.{0,12}手',
+    '保荐人': r'保荐',
+}
+
+
+def summary_issues(summary, facts):
+    """Check layout and evidence anchors. Independent review checks the judgments."""
+    errors = []
+    if summary and summary[-1]['role'] == 'signature':
+        summary = summary[:-1]
+    if len(summary) != 4 or summary[-1]['role'] != 'rating' or any(
+            b['role'] == 'rating' for b in summary[:-1]):
+        return ['editorial: exactly three numbered points required; one rating must follow the numbered summary']
+    for number, (block, keys) in enumerate(zip(summary[:3], _SUMMARY_SOURCES), 1):
+        text = block['text'].strip()
+        if (block['role'] not in {'opinion', 'paragraph'} or len(text.splitlines()) != 1
+                or not re.match(rf'^{number}[.．、]\s*\S', text)
+                or re.search(r'[。！？!?\s]\s*[1-9][.．、](?!\d)', text)):
+            errors.append(f'editorial: summary point {number} must be one separate numbered paragraph in order')
+        missing = [key for key in keys if facts.get(key, {}).get('id') not in block.get('fact_ids', [])]
+        if missing:
+            errors.append(f'editorial: summary point {number} must cite fact IDs for ' + ', '.join(missing))
+        if number == 3:
+            omitted = [name for name, pattern in _ISSUANCE_TOPICS.items() if not re.search(pattern, text)]
+            if omitted:
+                errors.append('editorial: summary point 3 must discuss issuance together; missing ' + '、'.join(omitted))
+    rating = summary[-1]['text'].strip()
+    errors.extend(rating_issues(rating))
+    if len(rating.splitlines()) != 1 or len(re.findall(r'[^。！？!?]+(?:[。！？!?]+|$)', rating)) != 1:
+        errors.append('editorial: final composite comment and rating must be one sentence')
+    return errors
+
 
 def apply_offer_editorial(report,bundle):
     if bundle.get('kind')!='offer':return report
@@ -182,13 +293,14 @@ def apply_offer_editorial(report,bundle):
         else:indices.append(found[0])
     if len(indices)==5 and indices!=sorted(indices):errors.append('editorial: section order')
     if len(indices)==5 and indices==sorted(indices):
-        intro=[b for b in blocks[:indices[0]] if b['text'].strip()]
-        if len(intro)!=1 or intro[0]['role']!='hook':errors.append('editorial: exactly one short hook before first section')
-        elif len(re.sub(r'\s+', '', intro[0]['text'])) > HOOK_MAX_CHARACTERS or len(re.findall(r'[^。！？!?]+(?:[。！？!?]+|$)', intro[0]['text'].strip())) != 1:
-            errors.append('editorial: hook must be one sentence and at most 45 non-whitespace characters')
+        try:
+            offer_digest(blocks)
+        except ValueError as exc:
+            errors.append(str(exc))
         basic=[b for b in blocks[indices[0]+1:indices[1]] if b['text'].strip()]
         errors.extend(basic_information_issues(basic, facts))
         financial=blocks[indices[1]+1:indices[2]]
+        errors.extend(financial_currency_issues(financial, bundle))
         errors.extend(financial_year_issues(financial, bundle))
         if not any(b['role']=='heading' and re.fullmatch(r'营收(?:[（(][^（）()]+[）)])?',b['text'].strip()) for b in financial):errors.append('editorial: separate revenue subheading required')
         # Profit yearly groups are a default, not a compulsory shape for every issuer.
@@ -226,18 +338,7 @@ def apply_offer_editorial(report,bundle):
                 and re.search(r'市盈率|市销率|市净率|(?<![A-Za-z])P[ESB](?![A-Za-z])|P/E|P/S|P/B|EV/EBITDA', valuation, re.I)
                 and re.search(r'贵|便宜|合理|折让|溢价|低估|高估|不宜.*判断|难以.*判断|无法.*判断', valuation)):
             errors.append('editorial: valuation needs listed-leader comparison, a comparable metric and a price judgment; reviewer must verify evidence and comparability')
-        summary=blocks[indices[4]+1:]
-        numbered=[i for i,b in enumerate(summary) if re.match(r'^\s*[1-4][.．、]\s*', b['text'])]
-        labels=[int(re.match(r'^\s*([1-4])', summary[i]['text']).group(1)) for i in numbered]
-        if labels not in ([1,2,3], [1,2,3,4]):
-            errors.append('editorial: summary must contain three or four short numbered points in order')
-        ratings=[i for i,b in enumerate(summary) if b['role']=='rating']
-        if len(ratings)!=1 or (numbered and ratings[0] <= numbered[-1]):
-            errors.append('editorial: final composite comment and rating must follow the numbered summary')
-        elif ratings:
-            errors.extend(rating_issues(summary[ratings[0]]['text']))
-            if len(re.findall(r'[^。！？!?]+(?:[。！？!?]+|$)', summary[ratings[0]]['text'].strip())) != 1:
-                errors.append('editorial: final composite comment and rating must be one sentence')
+        errors.extend(summary_issues(blocks[indices[4]+1:], facts))
         if any(b['role']=='rating' for b in blocks[:indices[4]+1]):
             errors.append('editorial: rating belongs after the numbered summary')
     for key in CORE_FIELDS['offer']:

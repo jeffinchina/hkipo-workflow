@@ -144,7 +144,10 @@ class OfferReliabilityTests(unittest.TestCase):
             self.failed_render.remove(code)
             raise RenderUnavailable([('office', 'RuntimeError')])
         return dict(event_id=event['event_id'], request_id='fixture-' + code,
-                    article={'title': code}, text=code, html='<p>' + code + '</p>',
+                    kind='offer', article={'title': code, 'blocks': [
+                        {'role': 'hook', 'text': code + ' 的看点在哪里？'},
+                        {'role': 'heading', 'text': '一、基本情况'}]},
+                    text=code, html='<p>' + code + '</p>',
                     files={'article.docx': code.encode()})
 
     def email(self, config, message, recipient):
@@ -157,6 +160,7 @@ class OfferReliabilityTests(unittest.TestCase):
         self.assertEqual(path, '/cgi-bin/draft/add')
         article, = payload['articles']
         code = article['title']
+        self.assertEqual(article['digest'], code + ' 的看点在哪里？')
         self.timeline[code].append('draft')
         self.drafts.append((code, article['thumb_media_id']))
         return {'media_id': 'simulated-' + code}

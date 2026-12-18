@@ -111,6 +111,55 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.d.draft(self.release,thumb_media_id='approved-cover',update_existing=True)['status'],'confirmed')
         self.assertEqual(self.wx.call.call_args.args[0],'/cgi-bin/draft/update')
         self.assertEqual(self.wx.call.call_args.args[2]['media_id'],'draft-id')
+    def offer_release(self, hook, kind='offer'):
+        self.bundle['kind'] = kind
+        self.article['blocks'] = [
+            {'role':'hook', 'text':hook, 'fact_ids':[]},
+            {'role':'heading', 'text':'一、基本情况', 'fact_ids':[]},
+            {'role':'paragraph', 'text':'公司介绍不属于摘要。', 'fact_ids':[]}]
+        return self.make_release()
+
+    def test_offer_digest_is_only_the_intro_on_add_and_update(self):
+        intro = '造的是 AI 芯片，钱赚到了吗？'
+        first = self.offer_release(intro)
+        result = self.d.draft(first, thumb_media_id='cover')
+        self.assertEqual(result['status'], 'confirmed')
+        article, = self.wx.call.call_args.args[2]['articles']
+        self.assertEqual(article['digest'], intro)
+        self.assertEqual(set(article), {'article_type','title','content','thumb_media_id','author',
+                                        'need_open_comment','only_fans_can_comment','digest'})
+        self.assertEqual(self.d.draft(first, thumb_media_id='cover')['status'], 'already_confirmed')
+        revised = '订单不少，回款却慢了。'
+        self.wx.call.return_value = {'errcode':0}
+        result = self.d.draft(self.offer_release(revised), thumb_media_id='cover', update_existing=True)
+        self.assertEqual(result['status'], 'confirmed')
+        self.assertEqual(self.wx.call.call_count, 2)
+        path, _, data = self.wx.call.call_args.args
+        self.assertEqual(path, '/cgi-bin/draft/update')
+        self.assertEqual(data['articles']['digest'], revised)
+        self.assertEqual(data['media_id'], 'draft-id')
+
+    def test_non_offer_unchanged_and_old_confirmed_draft_not_replayed(self):
+        intro = '这句话不会触发历史重推。'
+        old = self.d.draft(self.offer_release(intro, kind='allotment'), thumb_media_id='cover')
+        self.assertNotIn('digest', self.wx.call.call_args.args[2]['articles'][0])
+        # Same rendered content and account, as in a receipt from before digest support.
+        again = self.d.draft(self.offer_release(intro), thumb_media_id='cover', update_existing=True)
+        self.assertEqual(again['status'], 'already_confirmed')
+        self.assertEqual(again['delivery_key'], old['delivery_key'])
+        self.assertEqual(self.wx.call.call_count, 1)
+
+    def test_bad_offer_intro_never_uses_body_fallback_or_contacts_wechat(self):
+        for text in ('', '前半句\n后半句', '第一句。第二句。', '长'*46):
+            with self.subTest(text=text), self.assertRaisesRegex(DeliveryError, 'offer_digest_invalid'):
+                self.d.draft(self.offer_release(text), thumb_media_id='cover')
+        self.offer_release('一句引言。')
+        self.article['blocks'].append(copy.deepcopy(self.article['blocks'][0]))
+        with self.assertRaisesRegex(DeliveryError, 'offer_digest_invalid'):
+            self.d.draft(self.make_release(), thumb_media_id='cover')
+        self.wx.token.assert_not_called()
+        self.wx.call.assert_not_called()
+
     def test_missing_wechat_receipt_remains_unknown(self):
         self.wx.call.return_value={}
         r=self.d.draft(self.release,thumb_media_id='approved-cover');self.assertEqual(r['status'],'needs_reconciliation')

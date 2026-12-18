@@ -24,6 +24,12 @@ WeChatClient允许以上5种API路径，显式拒绝其他接口（含发布）�
 
 草稿版本回退A→B→A按当前最新confirmed payload判断；显式更新仍draft/update同media_id，不会被历史A投递key误当成已是当前内容。
 
+## 新股分析草稿摘要
+
+仅对 `kind=offer` 的新股分析，由投递程序从已校验的冻结稿中取得「一、基本情况」之前唯一的单行 `hook`。新增和更新私有图文草稿时，均将原句和标点写入 `digest`，并计入投递指纹。正文和邮件保持原样。缺失或不合规的引言在写作时退修，投递前复查，不以微信自动截取的正文代替。已按旧规则确认的相同稿件继续沿用原回执。
+
+只调用官方接口。当前[新增草稿](https://developers.weixin.qq.com/doc/service/api/draftbox/draftmanage/api_draft_add.html)和[更新草稿](https://developers.weixin.qq.com/doc/service/api/draftbox/draftmanage/api_draft_update.html)均未列出声明原创、赞赏或加入合集的设置字段，直接跳过这些设置。不通过浏览器或其他方式补设，不产生待办、提醒或额外重试。
+
 ## 封面裁切元数据
 
 2026-12-08只读核验当前微信官方[新增草稿](https://developers.weixin.qq.com/doc/service/api/draftbox/draftmanage/api_draft_add.html)及[更新草稿](https://developers.weixin.qq.com/doc/service/api/draftbox/draftmanage/api_draft_update.html)文档：`news` 图文支持 `cover_info.crop_percent_list`，比例为 `2.35_1` 与 `1_1`。左上角为 `(0,0)`、右下角为 `(1,1)`，每项使用字符串 `ratio/x1/y1/x2/y2`。当前文档没有旧式 `pic_crop_235_1/pic_crop_1_1` 顶层参数；实现采用当前正式结构。裁切只随草稿传递坐标，不改写、缩放或裁剪原图文件。

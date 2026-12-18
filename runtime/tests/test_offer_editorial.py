@@ -8,19 +8,25 @@ class OfferEditorialTests(unittest.TestCase):
         for title in SECTIONS:
             blocks.append({'role':'heading','text':title})
             if title==SECTIONS[0]:blocks.append({'role':'paragraph','text':'示例科技股份有限公司成立于2011年，总部位于安徽合肥，主要提供芯片产品。'})
-            if title==SECTIONS[1]:blocks.extend([{'role':'heading','text':'营收'},{'role':'paragraph','text':'2025年：1亿人民币','fact_ids':['revenue']},{'role':'heading','text':'净亏损'},{'role':'paragraph','text':'2025年：亏损0.1亿','fact_ids':['profit']}])
+            if title==SECTIONS[1]:blocks.extend([
+                {'role':'paragraph','text':'以下金额均为人民币。','fact_ids':['summary']},
+                {'role':'heading','text':'营收'},{'role':'paragraph','text':'2025年：1亿元','fact_ids':['revenue']},
+                {'role':'heading','text':'净亏损'},{'role':'paragraph','text':'2025年：亏损0.1亿元','fact_ids':['profit']}])
             if title==SECTIONS[2]:
                 values={'发行数量':'香港初始1万手','绿鞋':'有','基石':'无'}
                 blocks.extend({'role':'field','text':k+'：'+values.get(k,'测试')} for k in FIELDS)
             if title==SECTIONS[3]:blocks.append({'role':'paragraph','text':'相比已上市同行龙头，采用同年度利润口径的市盈率较低，价格有折让，但业务规模仍有差距。'})
             if title==SECTIONS[4]:blocks.extend([
-                {'role':'opinion','text':'1. 业务容易理解。'},
-                {'role':'opinion','text':'2. 盈利质量仍需观察。'},
-                {'role':'opinion','text':'3. 货量安排值得关注。'},
-                {'role':'rating','text':'综合来看，增长值得留意，库存仍需消化，建议给个7分。'}])
-        facts=[{'key':k,'status':'supported'} for k in CORE_FIELDS['offer']]
+                {'role':'opinion','text':'1. 车用芯片题材有吸引力，做功率器件的同行也不少。','fact_ids':['business']},
+                {'role':'paragraph','text':'2. 营收还没撑起利润，扭亏得看毛利能否改善。','fact_ids':['summary','profit']},
+                {'role':'opinion','text':'3. 公开发售货量少，有绿鞋却没基石，保荐人名气再大也得看认购需求。',
+                 'fact_ids':['over_allotment','cornerstones','hong_kong_offer_shares','sponsors']},
+                {'role':'rating','text':'题材有看头，亏损仍是扣分项，建议给个6分。'}])
+        facts=[{'key':k,'id':k,'status':'supported'} for k in CORE_FIELDS['offer']]
         next(f for f in facts if f['key']=='issuer_legal_name')['value']='示例科技股份有限公司'
-        facts.extend({'id':fid,'key':'financial.'+fid,'status':'supported','period':'截至2025-12-31止年度'} for fid in ('revenue','profit'))
+        next(f for f in facts if f['key']=='financials').update(id='summary',currency='CNY')
+        facts.extend({'id':fid,'key':'financial.'+fid,'status':'supported','period':'截至2025-12-31止年度',
+                      'currency':'CNY','unit':'亿元'} for fid in ('revenue','profit'))
         return {'kind':'offer','article':{'blocks':blocks},'facts':facts}
     def check(self,b):return apply_offer_editorial({'pass':True,'blocking':[]},b)
     def test_valid_structure_does_not_replace_fact_check(self):
@@ -75,6 +81,46 @@ class OfferEditorialTests(unittest.TestCase):
                 valuation['text']=f'以已上市同行龙头作参照，指标为{metric}，不算贵。'
                 self.assertTrue(any('listed-leader comparison' in issue for issue in self.check(b)['blocking']))
 
+    def test_summary_only_three_separate_numbered_points_then_rating(self):
+        b = self.bundle()
+        blocks = b['article']['blocks']
+        blocks.append({'role':'signature','text':'作者'})
+        self.assertTrue(self.check(b)['pass'])
+        for index in (-2, -1):
+            altered = copy.deepcopy(b)
+            altered['article']['blocks'].insert(index, {'role':'opinion', 'text':'4. 同期还有其他新股。'})
+            self.assertFalse(self.check(altered)['pass'])
+        for text in ('1. 重号', '2. 说财务。\n4. 另说市场。', '2. 说财务。4. 再多写一条。', '2. '):
+            with self.subTest(text=text):
+                altered = copy.deepcopy(b)
+                altered['article']['blocks'][-4]['text'] = text
+                self.assertFalse(self.check(altered)['pass'])
+        blocks.pop(-3)
+        self.assertFalse(self.check(b)['pass'])
+
+    def test_three_views_require_matching_sources_by_actual_id_in_order(self):
+        for pos, fid in [(-4, 'business'), (-3, 'summary'), (-2, 'over_allotment'),
+                         (-2, 'cornerstones'), (-2, 'hong_kong_offer_shares'), (-2, 'sponsors')]:
+            with self.subTest(fid=fid):
+                b = self.bundle()
+                b['article']['blocks'][pos]['fact_ids'].remove(fid)
+                self.assertTrue(any('must cite fact IDs' in issue for issue in self.check(b)['blocking']))
+        b = self.bundle()
+        first, second = b['article']['blocks'][-4:-2]
+        first['fact_ids'], second['fact_ids'] = second['fact_ids'], first['fact_ids']
+        self.assertFalse(self.check(b)['pass'])
+
+    def test_issuance_point_covers_all_four_even_with_complete_ledger(self):
+        for term in ('绿鞋', '基石', '公开发售货量', '保荐人'):
+            with self.subTest(term=term):
+                b = self.bundle()
+                point = b['article']['blocks'][-2]
+                point['text'] = point['text'].replace(term, '')
+                self.assertTrue(any('must discuss issuance' in i for i in self.check(b)['blocking']))
+        b = self.bundle()
+        b['article']['blocks'][-2]['text'] = '3、没有超额配售，也没基石，香港公开发售只有一万手，保荐人也难保证表现。'
+        self.assertTrue(self.check(b)['pass'])
+
     def test_rating_follows_numbered_summary_and_rejects_other_numbers(self):
         b=self.bundle()
         rating=next(p for p in b['article']['blocks'] if p['role']=='rating')
@@ -90,10 +136,10 @@ class OfferEditorialTests(unittest.TestCase):
         self.assertTrue(any('must follow the numbered summary' in issue for issue in self.check(b)['blocking']))
     def test_public_rounding_keeps_full_internal_precision(self):
         b=self.bundle()
-        next(p for p in b['article']['blocks'] if p['text']=='2025年：1亿人民币')['text']='2025年：7.96亿元人民币'
+        next(p for p in b['article']['blocks'] if p['text']=='2025年：1亿元')['text']='2025年：7.96亿元'
         b['facts'].append({'key':'financial.revenue.2025','status':'supported','value':'7.95504'})
         self.assertTrue(self.check(b)['pass'])
-        next(p for p in b['article']['blocks'] if '7.96亿元' in p['text'])['text']='2025年：7.95504亿元人民币'
+        next(p for p in b['article']['blocks'] if '7.96亿元' in p['text'])['text']='2025年：7.95504亿元'
         self.assertFalse(self.check(b)['pass'])
     def test_internal_audit_chain_is_not_reader_prose(self):
         b=self.bundle();b['article']['blocks'].append({'role':'paragraph','text':'经PDF第282页逐页核验，状态not_disclosed。'})
@@ -104,9 +150,79 @@ class OfferEditorialTests(unittest.TestCase):
             if p['text'].startswith('绿鞋：'):p['text']='绿鞋：有'
             if p['text'].startswith('基石：'):p['text']='基石：无'
         self.assertTrue(self.check(b)['pass'])
-    def test_author_currency_subheading_is_valid(self):
+    def test_only_two_exact_sourced_currency_openings_and_independent_offer_price(self):
         b=self.bundle()
-        next(p for p in b['article']['blocks'] if p['text']=='营收')['text']='营收（人民币）'
+        note=next(p for p in b['article']['blocks'] if p['text']=='以下金额均为人民币。')
+        next(f for f in b['facts'] if f['key']=='offer_price').update(currency='HKD')
+        for currency,text in [('CNY','以下金额均为人民币。'),('RMB','以下金额均为人民币。'),
+                              ('港元','以下金额均为港币。'),('HKD','以下金额均为港币。')]:
+            with self.subTest(currency=currency):
+                for f in b['facts']:
+                    if f.get('id') in ('summary','profit','revenue'): f['currency']=currency
+                note['text']=text
+                self.assertTrue(self.check(b)['pass'],self.check(b)['blocking'])
+                note['text']='以下金额均为港币。' if currency in ('RMB','CNY') else '以下金额均为人民币。'
+                self.assertFalse(self.check(b)['pass'])
+
+    def test_first_financial_block_is_a_verbatim_standalone_paragraph(self):
+        for text in ('以下金额均为人民币','以下金额均为人民币.','以下金额均为人民币。 ',
+                     '本节金额均为人民币。','以下金额均为人民币，利润未经调整。','以下金额均为人民币。\n营收',
+                     '以下金额均为人民币。按4月1日至次年3月31日统计。','以下金额均为港元。'):
+            with self.subTest(text=text):
+                b=self.bundle()
+                next(p for p in b['article']['blocks'] if p['text']=='以下金额均为人民币。')['text']=text
+                self.assertTrue(any('first financial paragraph' in i for i in self.check(b)['blocking']))
+        b=self.bundle()
+        blocks=b['article']['blocks']
+        note=next(p for p in blocks if p['text']=='以下金额均为人民币。')
+        note['role']='heading'
+        self.assertFalse(self.check(b)['pass'])
+        blocks.remove(note)
+        self.assertFalse(self.check(b)['pass'])
+        note['role']='paragraph'
+        blocks.insert(next(i for i,p in enumerate(blocks) if p['text']=='营收')+1,note)
+        self.assertFalse(self.check(b)['pass'])
+
+    def test_currency_cannot_be_repeated_in_financial_notes_subheadings_or_rows(self):
+        for text in ('营收（人民币）','净利润（港元，未调整）','2025年：1亿元人民币','以下金额均为人民币。',
+                     '本节金额均为港币。','单位：RMB','2026年上半年利润1200万港元。'):
+            with self.subTest(text=text):
+                b=self.bundle()
+                blocks=b['article']['blocks']
+                blocks.insert(next(i for i,p in enumerate(blocks) if p['text']=='营收'),
+                              {'role':'heading' if '（' in text else 'paragraph','text':text})
+                self.assertTrue(any('state currency once' in i for i in self.check(b)['blocking']))
+
+    def test_fx_explanation_is_not_a_duplicate_currency_label(self):
+        b=self.bundle()
+        blocks=b['article']['blocks']
+        blocks.insert(next(i for i,p in enumerate(blocks) if p['text']==SECTIONS[2]),
+                      {'role':'paragraph','text':'2026年上半年，因为人民币升值，出口收入减少。','fact_ids':['profit']})
+        self.assertTrue(self.check(b)['pass'])
+
+    def test_unverified_mixed_and_unsupported_currency_must_not_be_relabelled(self):
+        for fid,currency in [('summary',''),('summary','USD'),('summary','CNY/HKD'),('profit','HKD'),
+                             ('profit','USD'),('revenue','')]:
+            with self.subTest(fid=fid,currency=currency):
+                b=self.bundle()
+                next(f for f in b['facts'] if f.get('id')==fid)['currency']=currency
+                original=copy.deepcopy(b)
+                self.assertFalse(self.check(b)['pass'])
+                self.assertEqual(b,original)
+        b=self.bundle()
+        next(p for p in b['article']['blocks'] if p['text']=='以下金额均为人民币。')['fact_ids']=['profit']
+        self.assertFalse(self.check(b)['pass'])
+
+    def test_check_displayed_calculation_currency_not_currency_of_unrelated_inputs(self):
+        b=self.bundle()
+        row=next(p for p in b['article']['blocks'] if p['text']=='2025年：1亿元')
+        row['fact_ids']=['converted']
+        b['calculations']=[{'id':'converted','currency':'HKD','unit':'亿元','input_fact_ids':['revenue']}]
+        self.assertFalse(self.check(b)['pass'])
+        b['calculations'][0]['currency']='CNY'
+        self.assertTrue(self.check(b)['pass'])
+        b['kind']='allotment'
+        b['article']['blocks']=[]
         self.assertTrue(self.check(b)['pass'])
 
     def test_basic_information_starts_with_legal_name_founding_year_and_headquarters(self):
@@ -191,15 +307,18 @@ class OfferEditorialTests(unittest.TestCase):
 
     def test_noncalendar_rows_use_actual_start_year_with_one_opening_explanation(self):
         b=self.financial_fixture('截至2024-03-31止年度',2023)
-        i=next(i for i,p in enumerate(b['article']['blocks']) if p['text']==SECTIONS[1])+1
-        note={'role':'paragraph','text':'金额均为港元，按4月1日至次年3月31日统计，年份按起始年标记。'}
+        i=next(i for i,p in enumerate(b['article']['blocks']) if p['text']==SECTIONS[1])+2
+        note={'role':'paragraph','text':'按4月1日至次年3月31日统计，年份按起始年标记。'}
         b['article']['blocks'].insert(i,note)
         result=self.check(b)
         self.assertTrue(result['pass'],result['blocking'])
         self.assertEqual(next(f['period'] for f in b['facts'] if f.get('id')=='revenue'),'截至2024-03-31止年度')
-        note['text']='金额均为港元，以下年度数据按起始年标记。'
+        b['article']['blocks'].insert(i, {'role':'heading','text':'年度口径'})
+        self.assertFalse(self.check(b)['pass'])
+        b['article']['blocks'].pop(i)
+        note['text']='以下年度数据按起始年标记。'
         self.assertTrue(any('noncalendar annual rows need' in issue for issue in self.check(b)['blocking']))
-        note['text']='金额均为港元，按1月1日至12月31日统计，年份按起始年标记。'
+        note['text']='按1月1日至12月31日统计，年份按起始年标记。'
         self.assertTrue(any('noncalendar annual rows need' in issue for issue in self.check(b)['blocking']))
 
     def test_year_labels_follow_periods_not_fact_keys_or_wall_clock_year(self):
@@ -235,7 +354,7 @@ class OfferEditorialTests(unittest.TestCase):
 
     def test_explicit_cross_year_span_and_calculation_inputs_keep_actual_period(self):
         b=self.financial_fixture('2028-07-01至2029-06-30',2028)
-        i=next(i for i,p in enumerate(b['article']['blocks']) if p['text']==SECTIONS[1])+1
+        i=next(i for i,p in enumerate(b['article']['blocks']) if p['text']==SECTIONS[1])+2
         b['article']['blocks'].insert(i,{'role':'paragraph','text':'按7月1日至次年6月30日统计，年份按起始年标记。'})
         row=next(p for p in b['article']['blocks'] if p['text'].startswith('2028年：'))
         row['fact_ids']=['converted_revenue','previous_revenue']
@@ -256,7 +375,7 @@ class OfferEditorialTests(unittest.TestCase):
                             ('截至2025-02-28止年度',2024)):
             with self.subTest(period=period):
                 b=self.financial_fixture(period,year)
-                i=next(i for i,p in enumerate(b['article']['blocks']) if p['text']==SECTIONS[1])+1
+                i=next(i for i,p in enumerate(b['article']['blocks']) if p['text']==SECTIONS[1])+2
                 b['article']['blocks'].insert(i,{'role':'paragraph','text':'按3月1日至次年2月末统计，年份按起始年标记。'})
                 # Exact end dates remain in the facts; the shared note can name
                 # February's end without inventing a leap day in other years.

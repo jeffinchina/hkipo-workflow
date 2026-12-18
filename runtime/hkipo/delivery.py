@@ -179,7 +179,7 @@ def verify_release(release):
         qa=read_json(release['visual_qa_path'])
         if qa.get('confirmed') is not True or qa.get('docx_sha256')!=sha(files['article.docx']):
             raise DeliveryError('word_visual_qa_required')
-        return {'event_id':release['event_id'],'article':bundle['article'],'text':expected_text,'html':expected_html,'files':files}
+        return {'event_id':release['event_id'],'kind':bundle.get('kind'),'article':bundle['article'],'text':expected_text,'html':expected_html,'files':files}
     except DeliveryError:raise
     except Exception:
         raise DeliveryError('release_invalid_or_unreadable') from None
@@ -371,6 +371,19 @@ class Deliverer:
         account=sha(cfg['appid'].encode())
         existing=self._existing_draft(frozen['event_id'],account)
         payload={'title':title,'content':body,'cover':thumb_media_id if cover is None else sha(cover[1]),**metadata}
+        if frozen.get('kind') == 'offer':
+            # A pre-digest draft with otherwise identical content has already
+            # been delivered. Changing the default must not replay that draft.
+            if existing and existing.get('payload_sha256') == fingerprint(payload):
+                key = fingerprint([frozen['event_id'], 'wechat_draft', account, payload])
+                return {'status':'already_confirmed','delivery_key':key,'receipt':existing}
+            from .offer_editorial import offer_digest
+            try:
+                digest = offer_digest(frozen['article']['blocks'])
+            except ValueError:
+                raise DeliveryError('offer_digest_invalid') from None
+            metadata = {**metadata, 'digest': digest}
+            payload['digest'] = digest
         key=fingerprint([frozen['event_id'],'wechat_draft',account,payload])
         # Compare the current confirmed draft, not any historical receipt: A→B→A
         # is another update, not a no-op just because A once succeeded.
