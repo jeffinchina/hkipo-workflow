@@ -41,7 +41,7 @@ def source_repair(manifest, review, context, run_model, outdir, *, visual=None, 
     Findings are research hints only. The final independent reviewer sees the
     actual complete PDFs/text and must judge every absence claim independently.
     """
-    from .writer import COMMON, documents_context, save_json
+    from .writer import COMMON, documents_context, fit_source_prompt, save_json
     from .quality import _schema
     outdir = Path(outdir)
     prompt = COMMON + context + '''
@@ -59,6 +59,7 @@ remaining_work写[visual_page:document_id:页码]及原因。原文之外确需�
 待研究问题：\n''' + json.dumps({'independent': [i for i in review.get('issues', []) if i['severity'] == 'blocking'],
         'mechanical': (quality or {}).get('blocking', [])}, ensure_ascii=False)
     prompt += '\n完整正式原文：\n' + documents_context(manifest, visual)
+    prompt = fit_source_prompt(prompt, manifest, visual)
     result = run_model(prompt, SOURCE_REPAIR_SCHEMA, outdir, 'source-repair', **options)
     errors = []
     _schema(result, SOURCE_REPAIR_SCHEMA, 'source_repair', errors)

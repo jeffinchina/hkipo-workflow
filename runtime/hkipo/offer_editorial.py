@@ -126,6 +126,10 @@ def _annual_start(end):
 def _complete_annual_period(period):
     """Read explicit full-year periods, never infer a year from a fact's key."""
     text = re.sub(r'\s+', '', period)
+    # The ISO interval separator is valid only between two complete dates.
+    # Keep the exact twelve-month and displayed starting-year checks below.
+    if re.fullmatch(r'\d{4}-\d{2}-\d{2}/\d{4}-\d{2}-\d{2}', text):
+        text = text.replace('/', '至')
     ended = re.fullmatch(r'(?:截至|截止)' + _PERIOD_DATE + r'止(?:年度|全年)', text)
     span = re.fullmatch(_PERIOD_DATE + r'(?:至|到|—|–|-|~|～)' + _PERIOD_DATE + r'(?:止)?(?:年度|全年)?', text)
     try:

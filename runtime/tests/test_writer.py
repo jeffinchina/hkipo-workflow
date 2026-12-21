@@ -35,6 +35,38 @@ class WriterTests(unittest.TestCase):
         script.chmod(0o700)
         return str(script)
 
+    def test_long_review_retains_every_page_native_block_and_independent_transcription(self):
+        from hkipo.writer import documents_context, fit_source_prompt
+        def doc(name):
+            pages = []
+            for n in range(1, 501):
+                raw = f'原句 {n}，[bbox 8.7,6.5,4.3,2.1] 0.125%'
+                pages.append(dict(pdf_page=n, text=raw, native_blocks=[
+                    dict(text=raw, bbox=[-2.33, 7.99, 512.0, 765.78])]))
+            return dict(document_id=name, pages_total=500, sha256='a'*64, unreadable_pages=[], pages=pages)
+        manifest = {'documents':[doc('a'),doc('b')]}
+        visual = {('b',500): dict(decision='approved',transcription='转录原文',reason='fixture',reviewer='test')}
+        original = documents_context(manifest, visual)
+        before = '复核材料\n' + original + '\n额外要求'
+        self.assertEqual(fit_source_prompt(before, manifest, visual, limit=len(before)), before)
+        short = fit_source_prompt(before, manifest, visual, limit=len(before)-8900)
+        self.assertTrue(short.startswith('复核材料\n'))
+        self.assertTrue(short.endswith('\n额外要求'))
+        self.assertEqual(short.count('转录原文'), 1)
+        self.assertEqual(short.count('[-23,80,5120,7658] 原句 '), 1000)
+        expanded = short.replace('原文块前的 [x0,y0,x1,y1] 是边界框坐标，每个整数单位为 0.1 PDF 点。\n','')
+        expanded = expanded.replace('[-23,80,5120,7658] ', '[bbox -2.3,8.0,512.0,765.8] ')
+        self.assertEqual(expanded, before)
+
+    def test_large_source_never_truncates_or_guesses_an_unmarked_section(self):
+        from hkipo.writer import documents_context, fit_source_prompt
+        manifest = {'documents':[dict(document_id='a',pages_total=1,sha256='b'*64,
+            unreadable_pages=[],pages=[dict(pdf_page=1,text='a'*150)])]}
+        with self.assertRaisesRegex(ValueError, "exceeds CLI"):
+            fit_source_prompt(documents_context(manifest),manifest,limit=100)
+        with self.assertRaisesRegex(ValueError, "Cannot identify"):
+            fit_source_prompt('unrelated',manifest,limit=4)
+
     def test_capacity_requires_explicit_terminal_cli_error(self):
         from hkipo.cli_runtime import ModelCapacityError, terminal_model_busy
         busy = "Selected model is at capacity. Please try a different model."

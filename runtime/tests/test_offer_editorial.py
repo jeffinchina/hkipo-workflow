@@ -333,6 +333,15 @@ class OfferEditorialTests(unittest.TestCase):
         b=self.financial_fixture('截至2026-03-31止年度',2026)
         self.assertTrue(any('year label must match' in issue for issue in self.check(b)['blocking']))
 
+    def test_iso_interval_requires_complete_year_and_correct_label(self):
+        b = self.financial_fixture('2024-01-01/2024-12-31', 2024)
+        self.assertTrue(self.check(b)['pass'], self.check(b)['blocking'])
+        b = self.financial_fixture('2024-01-01/2024-12-31', 2023)
+        self.assertTrue(any('year label must match' in msg for msg in self.check(b)['blocking']))
+        for period in ('2024-01-01/2024-06-30', '2024-01-01/2025-12-31', '2024/25', '2024-01-01/2024-13-31'):
+            b = self.financial_fixture(period, 2024)
+            self.assertTrue(any('explicit complete annual period' in msg for msg in self.check(b)['blocking']))
+
     def test_historical_rows_reject_fiscal_labels_and_partial_year_rows(self):
         for label in ('2025财年','2025財年','2025年度','2025/26财年','2025财年（截至12月31日）','2025'):
             with self.subTest(label=label):
