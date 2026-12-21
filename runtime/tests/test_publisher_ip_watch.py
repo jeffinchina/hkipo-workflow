@@ -94,12 +94,42 @@ class PublisherIPWatchTests(unittest.TestCase):
             result=self.publisher.cycle()['results'][0]
             self.assertEqual(result['reason'],'smtp_preflight_retry' if i<2 else 'wechat_ip_whitelist_required')
             self.assertAlmostEqual(result['retry_at']-time.time(),delay,delta=2)
-            self.sender.draft.assert_called_once()
-            self.watch.blocked.assert_called_once()
+            self.assertEqual(self.sender.draft.call_count, int(i == 2))
+            self.assertEqual(self.watch.blocked.call_count, int(i == 2))
         self.assertEqual(self.sender.email.call_count,3)
         self.watch.probe.return_value={'status':'recovered','recovered_research_ids':[rid]}
         self.assertEqual(self.publisher.cycle()['results'][0]['status'],'delivered')
         self.assertEqual(self.sender.draft.call_count,2)
+
+    def test_legacy_combined_wait_preserves_smtp_timer_until_email_confirmed(self):
+        rid = self.add_job(1)
+        previous = {'reason': 'smtp_preflight_retry', 'mail_pending_with_ip': True,
+                    'recovery_attempt': 1, 'email': {'status': 'retryable'}, 'draft': self.ip_block()}
+        self.publisher._record(rid, 'deferred', previous, 0)
+        self.watch.probe.return_value = {'status': 'blocked', 'recovered_research_ids': []}
+        self.sender.email.side_effect = [{'status': 'retryable'}, {'status': 'confirmed'}]
+        for delay, reason in ((300, 'smtp_preflight_retry'), (18000, 'wechat_ip_whitelist_required')):
+            with self.publisher.store.connect() as db:
+                db.execute('UPDATE publication_runs SET retry_at=0 WHERE research_id=?', (rid,))
+            result = self.publisher.cycle()['results'][0]
+            self.assertEqual(result['reason'], reason)
+            self.assertAlmostEqual(result['retry_at'] - time.time(), delay, delta=2)
+        self.assertEqual(self.sender.email.call_count, 2)
+        self.sender.draft.assert_not_called()
+        self.watch.blocked.assert_not_called()
+
+    def test_ip_recovery_never_retries_uncertain_mail_from_legacy_mixed_failure(self):
+        rid = self.add_job(1)
+        previous = {'reason': 'wechat_ip_whitelist_required',
+                    'email': {'status': 'needs_reconciliation'}, 'draft': self.ip_block()}
+        self.publisher._record(rid, 'deferred', previous, time.time() + 18000)
+        self.watch.probe.return_value = {'status': 'recovered', 'recovered_research_ids': [rid]}
+        result = self.publisher.cycle()['results'][0]
+        self.assertEqual(result['status'], 'needs_attention')
+        self.assertIsNone(self.publication(rid)['retry_at'])
+        self.assertEqual(self.publisher.cycle()['results'], [])
+        self.sender.email.assert_not_called()
+        self.sender.draft.assert_not_called()
 
     def test_known_ip_wait_cannot_bypass_five_hours_via_draft_retry(self):
         rid = self.add_job(1)

@@ -337,6 +337,55 @@ class PublisherTests(unittest.TestCase):
                 self.publisher.cycle()
                 self.sender.email.assert_called_once()
 
+    def test_smtp_preflight_leaves_first_cover_for_other_confirmed_article(self):
+        self.enable()
+        self.settings.offer_cover_rotation = rotation()
+        watch = Mock()
+        watch.probe.return_value = {'status': 'healthy'}
+        self.publisher = Publisher(self.settings, preparer=self.preparer, deliverer=self.sender, ip_watch=watch)
+        first, second = [self.add(i, episode_id=f'ipo-{i:05d}-2026-11-27-0123456789ab') for i in (1, 2)]
+        self.sender.email.side_effect = [{'status': 'retryable', 'error': 'smtp_delivery_not_started'},
+                                         {'status': 'confirmed'}, {'status': 'confirmed'}]
+        batch = self.publisher.cycle()['results']
+        self.assertEqual([r['status'] for r in batch], ['deferred', 'delivered'])
+        self.assertEqual(batch[0]['reason'], 'smtp_preflight_retry')
+        self.assertAlmostEqual(batch[0]['retry_at'] - time.time(), 60, delta=2)
+        self.sender.draft.assert_called_once_with(self.prepare(self.research / second),
+                                                  update_existing=True, **rotation()[0])
+        with self.publisher.store.connect() as db:
+            self.assertEqual([row[0] for row in db.execute('SELECT event_id FROM offer_draft_covers')],
+                             ['event-' + second])
+        self.assertEqual(self.publisher.cycle()['results'], [])
+        self.make_due(first)
+        self.assertEqual(self.publisher.cycle()['results'][0]['status'], 'delivered')
+        self.sender.draft.assert_called_with(self.prepare(self.research / first),
+                                              update_existing=True, **rotation()[1])
+
+    def test_partial_smtp_acceptance_requires_reconciliation_without_draft_or_resend(self):
+        self.enable()
+        rid = self.add(1)
+        config = {'email': {'smtp_host': 'smtp.example.invalid', 'smtp_port': 465,
+                            'user': 'sender@example.invalid', 'password': 'offline-fixture',
+                            'recipients': ['first@example.invalid', 'second@example.invalid']}}
+        sender = Deliverer(self.publisher.store, config=config)
+        sender.draft = Mock()
+        self.publisher.deliverer = sender
+        self.publisher.offer_covers = Mock()
+        frozen = {'event_id': 'event-' + rid, 'article': {'title': 'Fixture'}, 'text': 'Body',
+                  'html': '<p>Body</p>', 'files': {'article.docx': b'fixture'}}
+        with patch('hkipo.delivery.verify_release', return_value=frozen), \
+             patch('hkipo.delivery.personal_qr_source', return_value='unused-qr-fixture'), \
+             patch('hkipo.delivery.smtplib.SMTP_SSL') as connection:
+            smtp = connection.return_value.__enter__.return_value
+            smtp.sendmail.return_value = {'second@example.invalid': (550, 'refused')}
+            result = self.publisher.cycle()['results'][0]
+            self.assertEqual(result['email']['status'], 'needs_reconciliation')
+            self.assertEqual(result['status'], 'needs_attention')
+            self.assertEqual(self.publisher.cycle()['results'], [])
+            smtp.sendmail.assert_called_once()
+        self.publisher.offer_covers.select.assert_not_called()
+        sender.draft.assert_not_called()
+
     def test_four_cover_wide_and_square_rotation_reaches_draft_through_publisher(self):
         self.enable()
         self.settings.offer_cover_rotation = rotation()

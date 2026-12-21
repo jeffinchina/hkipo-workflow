@@ -20,6 +20,9 @@ from .store import StateStore
 from .wechat_ip_watch import WeChatIPWatch
 
 
+_CONFIRMED = {'confirmed', 'already_confirmed'}
+
+
 def _error_fields(exc):
     """Never serialize exception messages, paths, API payloads or SQL."""
     name=type(exc).__name__
@@ -229,6 +232,13 @@ class Publisher:
                 previous={}
                 try:
                     previous=json.loads(row['previous_report']) if row['previous_report'] else {}
+                    # Older mixed failures could defer an uncertain email along
+                    # with a retryable draft. IP recovery cannot authorize a resend.
+                    prior_mail=previous.get('email',{}).get('status')
+                    if prior_mail is not None and prior_mail not in _CONFIRMED and prior_mail!='retryable':
+                        report={k:v for k,v in previous.items() if k not in {'recovery_attempt','retry_at'}}
+                        results.append(self._record(rid,'needs_attention',{**report,'reason':'email_confirmation_required'}))
+                        continue
                     legacy_ip_wait=(previous.get('reason')=='delivery_preflight_retry' and
                                     previous.get('draft',{}).get('error')=='wechat_token_unavailable')
                     # A retryable SMTP preflight owns its own short timer. A
@@ -236,7 +246,7 @@ class Publisher:
                     mail_wait=previous.get('mail_pending_with_ip') is True
                     hold_draft=((previous.get('reason')=='wechat_ip_whitelist_required' or legacy_ip_wait or mail_wait)
                                 and ip_state.get('status') in {'blocked','monitor_failed','unhealthy'})
-                    if hold_draft and not mail_wait and previous.get('email',{}).get('status')!='retryable':
+                    if hold_draft and not mail_wait and prior_mail!='retryable':
                         report={key:value for key,value in previous.items()
                                 if key not in {'reason','recovery_attempt','retry_at'}}
                         results.append(self._retry(row,'wechat_ip_whitelist_required',report))
@@ -281,11 +291,20 @@ class Publisher:
                     sender=self.deliverer or Deliverer(self.store,config_path=cfg.private_config)
                     try:email=self._confirmed_email(previous,release) or sender.email(release)
                     except DeliveryError:email={'status':'blocked','error':'email_preparation_failed'}
+                    # Never consume a cover slot or mutate a draft while email
+                    # is outstanding. Only a known unsent preflight can retry.
+                    if email.get('status') not in _CONFIRMED:
+                        report={'email':email,'draft':previous.get('draft',{'status':'waiting_for_email'}),
+                                'mail_pending_with_ip':hold_draft,'release_path':str(job/'release.json')}
+                        if email.get('status')=='retryable':
+                            results.append(self._retry(row,'smtp_preflight_retry',report))
+                        else:
+                            results.append(self._record(rid,'needs_attention',{**report,'reason':'email_confirmation_required'}))
+                        continue
                     if hold_draft:
-                        pending=email.get('status')=='retryable'
                         report={'email':email,'draft':{'status':'retryable','error':'wechat_ip_whitelist_required'},
-                                'mail_pending_with_ip':pending,'release_path':str(job/'release.json')}
-                        results.append(self._retry(row,'smtp_preflight_retry' if pending else 'wechat_ip_whitelist_required',report))
+                                'mail_pending_with_ip':False,'release_path':str(job/'release.json')}
+                        results.append(self._retry(row,'wechat_ip_whitelist_required',report))
                         continue
                     try:
                         cover={'thumb_media_id':cfg.thumb_media_id}
@@ -295,7 +314,6 @@ class Publisher:
                     except DeliveryError as exc:
                         code=str(exc)
                         draft={'status':'retryable','error':code} if code.startswith('offer_cover_') else {'status':'blocked','error':'draft_preparation_failed'}
-                    confirmed={'confirmed','already_confirmed'}
                     report={'email':email,'draft':draft,'release_path':str(job/'release.json'),'mail_pending_with_ip':False}
                     if draft.get('error')=='wechat_ip_whitelist_required' and draft.get('errcode')==40164:
                         try:
@@ -305,16 +323,12 @@ class Publisher:
                             alert={'status':'monitor_failed',**_error_fields(exc)}
                         report['ip_whitelist']=alert
                         ip_state.setdefault('blocked',[]).append(alert)
-                    outcomes={email.get('status'),draft.get('status')}
-                    if 'retryable' in outcomes:
+                    if draft.get('status')=='retryable':
                         draft_reason=draft.get('error','')
                         reason=draft_reason if (draft_reason.startswith('offer_cover_') or draft_reason=='wechat_ip_whitelist_required') else 'delivery_preflight_retry'
-                        if reason=='wechat_ip_whitelist_required' and email.get('status')=='retryable':
-                            reason='smtp_preflight_retry'
-                            report['mail_pending_with_ip']=True
                         results.append(self._retry(row,reason,report))
                     else:
-                        results.append(self._record(rid,'delivered' if outcomes<=confirmed else 'needs_attention',report))
+                        results.append(self._record(rid,'delivered' if draft.get('status') in _CONFIRMED else 'needs_attention',report))
                 except RenderUnavailable as exc:
                     results.append(self._retry(row,'word_render_unavailable',{'failures':exc.failures}))
                 except WordLayoutRejected:
