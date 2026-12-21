@@ -10,6 +10,7 @@ from pathlib import Path
 import threading
 import uuid
 from .downloads import DownloadError,PDFDownloader
+from .cli_runtime import ModelCapacityError
 from .quota import QuotaDeferred,QuotaUnavailable,quota_deferral
 
 SOURCE_RECHECK_SECONDS=900
@@ -189,6 +190,10 @@ class Worker:
             self.store.record_stage(claim['event_ids'],'written',{'research_id':research_id,'status':status,'written_at':datetime.now(timezone.utc).isoformat()})
             answer.update(research_id=research_id,logical_event_id=logical_event_id,writer_result=result)
             return answer
+        except ModelCapacityError:
+            # Release the slot, keep completed draft checksums, and let other
+            # offers proceed. This is neither a bad article nor a quota reset.
+            return self._finish(claim,'awaiting_source','model_capacity',300)
         except QuotaDeferred as error:
             # Peer selection can encounter a real limit before a research ID exists.
             wait=quota_deferral(error.observation)

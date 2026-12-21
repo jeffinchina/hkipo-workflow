@@ -190,6 +190,161 @@ class PeerSourcesTests(TestCase):
         with self.assertRaisesRegex(peer.PeerSourceError, 'peer_capital_change'):
             self.run_collection()
 
+    def test_disclosure_current_total_ignores_later_offering_assumptions(self):
+        self.cap_title = '测试冷机股份有限公司关于向特定对象发行股票摊薄即期回报的公告'
+        self.capital = ('不考虑其他因素。截至本公告披露日，公司总股本为208,096,068股，'
+                        '假设本次发行完成后，公司总股本将达到270,524,888股。')
+        self.assertEqual(peer._current_shares(peer.normalize_quote(self.capital)), 208096068)
+        self.assertEqual(len(self.run_collection()), 4)
+
+    def test_explicit_exact_total_in_ten_thousand_shares(self):
+        self.cap_title = '测试冷机股份有限公司关于补选董事及选举董事长的公告'
+        self.capital = ('已完成交接。截至本公告披露之日，某女士直接持有公司股份4,914.54万股，'
+                        '占公司当前总股本20,553.0420万股的23.91%。')
+        self.assertEqual(peer._current_shares(peer.normalize_quote(self.capital)), 205530420)
+        self.assertEqual(len(self.run_collection()), 4)
+
+    def test_rounded_approximate_and_future_capital_do_not_pass(self):
+        for tail in ('约20,553.0420万股', '20,553.04万股', '20,553.04201万股',
+                     '将达到20,553.0420万股', '20,55.0420万股'):
+            with self.subTest(tail=tail), self.assertRaisesRegex(peer.PeerSourceError, 'peer_capital_missing'):
+                self.capital = '已完成交接。截至本公告披露日，某人持有公司股份100万股，占公司当前总股本' + tail + '的1%。'
+                self.run_collection()
+        for text in ('截至本公告披露日，公司总股本预计为260,000,000股',
+                     '假设截至本公告披露日，公司总股本为260,000,000股',
+                     '截至本公告披露日，公司总股本为约200,000,000股',
+                     '截至本公告披露日，公司总股本为2,00,000,000股'):
+            with self.subTest(text=text), self.assertRaisesRegex(peer.PeerSourceError, 'peer_capital_missing'):
+                self.capital = text
+                self.run_collection()
+
+    def test_corporate_suffix_does_not_exhaust_capital_document_budget(self):
+        def filings(url, body):
+            if url == peer.DISCLOSURES and not parse_qs(body.decode()).get('category'):
+                rows = [self.catalog_row('测试冷机股份有限公司董事会会议公告', self.cap_day, 1100000 + i)
+                        for i in range(7)]
+                rows.append(self.catalog_row('关于回购股份的公告', self.cap_day, 1000003))
+                return _data(dict(totalAnnouncement=len(rows), announcements=rows))
+            return self.fetch(url, body)
+        self.http.side_effect = filings
+        self.assertEqual(len(self.run_collection()), 4)
+        self.assertEqual(sum(c.args[0].startswith(peer.PDF_ROOT) for c in self.http.call_args_list), 3)
+
+    def test_share_changes_are_checked_before_ordinary_candidate_filter(self):
+        for title in ('向特定对象发行结果', '股权激励行权', '回购注销限制性股票实施公告',
+                      '完成注销', '完成股份註銷', '股份註銷完成', '配售完成', '完成新股配售',
+                      '合併股份', '轉股結果', '新增股份上市', '翌日披露報表'):
+            with self.subTest(title=title):
+                self.assertTrue(peer._capital_event(title))
+        for title in ('回购A股进展', '已回购尚未注销', '股份購回但尚未註銷', '已增持股份'):
+            self.assertFalse(peer._capital_event(title))
+        def filings(url, body):
+            if url == peer.DISCLOSURES and not parse_qs(body.decode()).get('category'):
+                rows = [self.catalog_row('关于回购股份的公告', self.cap_day, 1000003),
+                        self.catalog_row('向特定对象发行结果', self.cap_day, 1000004)]
+                return _data(dict(totalAnnouncement=2, announcements=rows))
+            return self.fetch(url, body)
+        self.http.side_effect = filings
+        with self.assertRaisesRegex(peer.PeerSourceError, 'peer_capital_change'):
+            self.run_collection()
+
+    def hk_fixture(self):
+        self.cap_title = 'H股公告-翌日披露报表'
+        self.cap_day = '2024-09-28'
+        self.lookup = b'callback({"stockInfo":[{"code":"02123","stockId":101}]});\r\n'
+        self.monthly_link = '/listedco/listconews/sehk/2024/1004/2024100400105_c.pdf'
+        self.hk_rows = [dict(NEWS_ID='12345678', STOCK_CODE='02123', STOCK_NAME=self.name,
+                             TITLE='截至2024年9月30日止月份之股份發行人的證券變動月報表',
+                             DATE_TIME='04/10/2024 14:30', FILE_LINK=self.monthly_link)]
+        self.monthly = ['FF301 截至月份：2024年9月30日', 'II.已發行股份及/或庫存股份變動',
+                        '普通股股份類別H於香港聯交所上市(註1)是證券代號(如上市)02123',
+                        '已發行股份總數上月底結存1000000本月底結存1000000',
+                        '普通股股份類別A於香港聯交所上市(註1)否證券代號(如上市)002123',
+                        '已發行股份總數上月底結存2340000本月底結存2340000', 'III.']
+        self.more = False
+
+        def fetch(url, body):
+            if url.startswith(peer.PDF_ROOT) and url.endswith(('1000001.PDF', '1000002.PDF')):
+                return _pdf('证券代码：002123 证券简称：测试冷机',
+                            '2024年半年度报告摘要' if url.endswith('1000001.PDF') else self.annual,
+                            'H股 香港联交所 测试冷机 2123 不适用',
+                            '主营业务为冷藏设备，营业收入，归属于上市公司股东的净利润')
+            if url.startswith(peer.HKEX + '/search/prefix.do?'):
+                self.assertIn('name=02123', url)
+                return self.lookup
+            if url.startswith(peer.HKEX + '/search/titleSearchServlet.do?'):
+                self.assertIn('stockId=101', url)
+                self.assertIn('toDate=20241014', url)
+                return _data(dict(result=self.hk_rows, loadedRecord=len(self.hk_rows),
+                                  recordCnt=len(self.hk_rows) + int(self.more), hasNextRow=self.more))
+            if url == peer.HKEX + self.monthly_link:
+                return _pdf(*self.monthly)
+            return self.fetch(url, body)
+        self.http.side_effect = fetch
+
+    def test_direct_hk_monthly_verifies_both_listings_and_freezes_pdf(self):
+        self.hk_fixture()
+        paths = self.run_collection()
+        self.assertEqual(len(paths), 4)
+        folder = Path(paths[2]).parent
+        self.assertEqual(Path(paths[2]).suffix, '.pdf')
+        receipt = json.loads((folder / 'verified.json').read_text())
+        self.assertEqual(receipt['sources'][Path(paths[2]).name]['url'], peer.HKEX + self.monthly_link)
+        self.assertEqual(paths, self.run_collection())
+        self.assertEqual(self.editor.call_count, 1)
+
+    def test_hk_monthly_rejects_incomplete_history_stale_wrong_and_ambiguous_pdfs(self):
+        for case in ('callback', 'issuer', 'redirect', 'duplicate', 'truncated', 'wrong_month',
+                     'wrong_a', 'wrong_h', 'recent_mainland', 'recent_hk'):
+            self.hk_fixture()
+            if case == 'callback':
+                self.lookup += b'not_json()'
+            if case == 'issuer':
+                self.hk_rows[0]['STOCK_CODE'] = '09999'
+            if case == 'redirect':
+                self.hk_rows[0]['FILE_LINK'] = 'https://fake.hkexnews.hk' + self.monthly_link
+            if case == 'duplicate':
+                self.hk_rows.append(dict(self.hk_rows[0], NEWS_ID='99'))
+            if case == 'truncated':
+                self.more = True
+            if case == 'wrong_month':
+                self.monthly[0] = 'FF301 截至月份：2024年9月29日'
+            if case == 'wrong_a':
+                self.monthly[4] = self.monthly[4].replace('002123', '002124')
+            if case == 'wrong_h':
+                self.monthly[2] = self.monthly[2].replace('02123', '02124')
+            if case == 'recent_mainland':
+                self.cap_day = '2024-10-08'
+            if case == 'recent_hk':
+                self.hk_rows.append(dict(self.hk_rows[0], NEWS_ID='99', TITLE='翌日披露報表',
+                                         DATE_TIME='03/10/2024 09:00'))
+            with self.subTest(case=case), self.assertRaises(peer.PeerSourceError):
+                self.run_collection()
+            self.assertFalse(any(self.root.rglob('verified.json')))
+
+    def test_identical_fixing_reuses_response_in_same_run_only(self):
+        archive = peer._Archive(self.root)
+        first = archive.get(peer.CFETS)
+        self.assertEqual(archive.get(peer.CFETS), first)
+        self.assertEqual(self.http.call_count, 1)
+        peer._Archive(self.root).get(peer.CFETS)
+        self.assertEqual(self.http.call_count, 2)
+
+    def test_dual_listing_history_covers_changes_on_later_catalog_pages(self):
+        self.hk_fixture()
+        normal = self.http.side_effect
+
+        def filings(url, body):
+            if url == peer.DISCLOSURES and not parse_qs(body.decode()).get('category'):
+                page = int(parse_qs(body.decode())['pageNum'][0])
+                rows = ([self.catalog_row('例行公告', '2024-10-12', 1100000 + i) for i in range(30)]
+                        if page == 1 else [self.catalog_row('股份注销完成', '2024-10-02', 1200000)])
+                return _data(dict(totalAnnouncement=31, announcements=rows))
+            return normal(url, body)
+        self.http.side_effect = filings
+        with self.assertRaisesRegex(peer.PeerSourceError, 'peer_recent_capital_event'):
+            self.run_collection()
+
     def test_untrusted_transport_error_redacted_and_quota_preserved(self):
         self.http.side_effect = RuntimeError('private material')
         with self.assertRaisesRegex(peer.PeerSourceError, '^peer_collection_unavailable$'):

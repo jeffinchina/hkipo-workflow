@@ -17,6 +17,10 @@ def _latest(db, episode):
 
 
 def _phase(state, reason=None):
+    if reason in {'model_capacity', 'ModelCapacityError'}:
+        return '写作或复核遇到模型繁忙，已安排重试。文章通过独立审核后发送。'
+    if state == 'awaiting_source' and reason == 'peer_sources_unavailable':
+        return '正式招股文件已确认。正在补核同行估值资料，文章会在资料齐备并通过审核后发送。'
     if reason in {'quota_reserve', 'quota_window_exhausted', 'quota_deferred'}:
         return '尚未完成：模型额度保护暂停中，等待额度恢复后继续。'
     return {

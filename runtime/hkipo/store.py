@@ -251,14 +251,14 @@ class StateStore:
             # Lock waits must not consume a new lease or delay expiry recovery.
             current=now if now is not None else datetime.now(timezone.utc)
             stamp=current.astimezone(timezone.utc).isoformat();until=(current+timedelta(seconds=lease_seconds)).astimezone(timezone.utc).isoformat()
-            c.execute("UPDATE jobs SET status=CASE WHEN reason IN ('authoritative_source_unresolved','official_download_retry','official_download_rate_limited','peer_sources_unavailable','quota_check_unavailable') THEN 'awaiting_source' WHEN attempts>=? THEN 'blocked' ELSE 'pending' END,reason=CASE WHEN reason IN ('authoritative_source_unresolved','official_download_retry','official_download_rate_limited','peer_sources_unavailable','quota_check_unavailable') THEN reason ELSE 'lease_expired' END,claim_token=NULL,worker_id=NULL WHERE status='running' AND lease_until<=?",(max_attempts,stamp))
+            c.execute("UPDATE jobs SET status=CASE WHEN reason IN ('authoritative_source_unresolved','official_download_retry','official_download_rate_limited','model_capacity','peer_sources_unavailable','quota_check_unavailable') THEN 'awaiting_source' WHEN attempts>=? THEN 'blocked' ELSE 'pending' END,reason=CASE WHEN reason IN ('authoritative_source_unresolved','official_download_retry','official_download_rate_limited','model_capacity','peer_sources_unavailable','quota_check_unavailable') THEN reason ELSE 'lease_expired' END,claim_token=NULL,worker_id=NULL WHERE status='running' AND lease_until<=?",(max_attempts,stamp))
             rows=c.execute("SELECT j.*,e.payload FROM jobs j JOIN events e USING(event_id) WHERE ((j.status IN ('pending','failed') AND j.attempts<?) OR j.status='awaiting_source') AND (j.retry_after IS NULL OR j.retry_after<=?) ORDER BY CASE WHEN j.status='awaiting_source' THEN 2 WHEN json_extract(e.payload,'$.kind')='offer' THEN 0 ELSE 1 END,j.updated_at,j.event_id",(max_attempts,stamp)).fetchall()
             classes={r['event_id']:dict(r) for r in c.execute('SELECT * FROM worker_classifications')}
             def groupkey(e):return (e['stock_code'],e['kind'],e['language'],classes.get(e['event_id'],{}).get('episode_id',e['event_id']))
             # One logical article can have multiple language editions. Keep
             # the document sets separate but never write the article in parallel.
             def article_key(key):return (key[0],key[1],key[3])
-            running=c.execute("SELECT e.payload FROM jobs j JOIN events e USING(event_id) WHERE j.status='running' OR (j.status IN ('pending','failed','awaiting_source') AND j.reason IN ('quota_reserve','quota_window_exhausted','official_download_rate_limited') AND j.retry_after>?)",(stamp,)).fetchall()
+            running=c.execute("SELECT e.payload FROM jobs j JOIN events e USING(event_id) WHERE j.status='running' OR (j.status IN ('pending','failed','awaiting_source') AND j.reason IN ('quota_reserve','quota_window_exhausted','official_download_rate_limited','model_capacity') AND j.retry_after>?)",(stamp,)).fetchall()
             busy={article_key(groupkey(json.loads(r['payload']))) for r in running}
             waiting_for_notice=_offers_awaiting_notice(c,offer_notice_enabled_since,current)
             selected=None
@@ -352,7 +352,7 @@ class StateStore:
             continuing=status in {'revision_pending','awaiting_source'}
             job_status={'revision_pending':'pending','material_only':'complete'}.get(status,status)
             retry=(datetime.fromisoformat(stamp)+timedelta(seconds=retry_seconds)).isoformat() if continuing else None
-            count=c.execute("UPDATE jobs SET status=?,reason=?,claim_token=NULL,worker_id=NULL,lease_until=NULL,retry_after=?,attempts=MAX(0,attempts-CASE WHEN reason IN ('authoritative_source_unresolved','official_download_retry','official_download_rate_limited','peer_sources_unavailable','quota_check_unavailable') THEN 0 ELSE ? END),updated_at=? WHERE claim_token=? AND status='running' AND lease_until>?",(job_status,reason,retry,int(continuing),stamp,token,stamp)).rowcount
+            count=c.execute("UPDATE jobs SET status=?,reason=?,claim_token=NULL,worker_id=NULL,lease_until=NULL,retry_after=?,attempts=MAX(0,attempts-CASE WHEN reason IN ('authoritative_source_unresolved','official_download_retry','official_download_rate_limited','model_capacity','peer_sources_unavailable','quota_check_unavailable') THEN 0 ELSE ? END),updated_at=? WHERE claim_token=? AND status='running' AND lease_until>?",(job_status,reason,retry,int(continuing),stamp,token,stamp)).rowcount
             if not count:return 0
             logical_id=payload.get('event',{}).get('event_id')
             if status=='ready_for_delivery' and logical_id:

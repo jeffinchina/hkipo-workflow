@@ -28,6 +28,22 @@ def opening_dates(text, pattern=_OPENING_DATE):
     return {date(int(y), int(m), int(d)) for y, m, d in pattern.findall(text)}
 
 
+def _source_labels(decision, links):
+    """Use only the document links already checked against local PDF hashes."""
+    names = {'announcement':'正式发售公告', 'prospectus':'招股书'}
+    labels = {}
+    for item in decision['audit']:
+        cover = item.get('cover', {})
+        role = cover.get('document_role')
+        if not cover.get('pass') or item.get('role_conflict') or role not in names:
+            continue
+        for evidence in item['official_evidence']:
+            if (evidence.get('role') == role and evidence.get('stock_code') == decision['stock_code']
+                    and evidence['url'] in links):
+                labels[evidence['url']] = names[role]
+    return labels
+
+
 def _official_documents(decision):
     # A confirmed document's identity and link remain usable even when its
     # timetable uses a layout this parser cannot yet understand.
@@ -56,11 +72,11 @@ def official_timetable(decision):
     for pdf, links in _official_documents(decision):
         with fitz.open(stream=pdf, filetype='pdf') as doc:
             texts = [doc[page].get_text() for page in range(min(16, len(doc)))]
+        sources.update(links)
         found = {day for page in texts for day in opening_dates(page)}
         if found:
             dates.update(found)
             closing_dates.update(day for page in texts for day in opening_dates(page, _CLOSING_DATE))
-            sources.update(links)
     if len(dates) != 1:
         raise ValueError('missing_or_conflicting_opening_timetable')
     start = dates.pop()
@@ -123,7 +139,8 @@ class OfferNotices:
                 if not links:
                     raise ValueError('confirmed_official_offer_documents_missing')
                 payload = {'opening_date': None, 'closing_date': None, 'code': decision['stock_code'],
-                           'issuer': decision['issuer'], 'sources': links, 'classification': path.name}
+                           'issuer': decision['issuer'], 'sources': links, 'classification': path.name,
+                           'source_labels': _source_labels(decision, links)}
                 try:
                     opening, closing, timetable_links = official_timetable(decision)
                     payload.update(opening_date=opening.isoformat(),
@@ -171,7 +188,8 @@ class OfferNotices:
                               f'【港股新股发现提醒】{identity}' if unknown_timetable else
                               f'【港股招股提醒{"补发" if late else ""}】{identity}')
             msg['Message-ID'] = mid
-            sources = '\n'.join(payload['sources'])
+            labels = payload.get('source_labels', {})
+            sources = '\n'.join((labels[url] + '\n' if url in labels else '') + url for url in payload['sources'])
             if slot:
                 status, text = current_article(self.store, episode, self.research_root)
                 progress = '当前文章写作情况：' + status
@@ -185,6 +203,8 @@ class OfferNotices:
             else:
                 day = payload['opening_date'] if late or not on_opening_day else f"今天（{payload['opening_date']}，香港时间）"
                 facts = f'{identity} 的公开招股开始日期为{day}。'
+                if payload.get('closing_date'):
+                    facts += f"\n香港公开发售截止登记日为 {payload['closing_date']}，券商截单时间以各自通知为准。"
             msg.set_content(f"{facts}\n\n{progress}\n\n港交所正式文件\n{sources}\n")
         except (OSError, ValueError, RuntimeError, TypeError):
             return 'retryable'
@@ -266,7 +286,7 @@ class OfferNotices:
         opening, closing, sources = official_timetable(decision)
         return {**payload, 'opening_date': opening.isoformat(),
                 'closing_date': closing.isoformat() if closing else None, 'sources': sources,
-                'classification': path.name}
+                'classification': path.name, 'source_labels': _source_labels(decision, sources)}
 
     def _send_due_reminders(self, now, blocked):
         results = []

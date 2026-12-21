@@ -293,17 +293,27 @@ class LocalService:
             cache=state['classification_inputs']
             previous=input_key(4)
             refresh=any(e['event_id'] in changed for e in material)
-            if cache.get(previous,{}).get('decision')=='confirmed' and not refresh:continue
-            identity=input_key(5) if paired else previous
             recent=paired and (refresh or any(d>=cutoff for d in dates))
+            prior_keys=[previous, input_key(5)] if paired else [previous]
+            # A cached success is usable only while its classification file
+            # exists. Rebuild missing current evidence without clearing receipts.
+            def confirmed(k):
+                return (cache.get(k,{}).get('decision')=='confirmed' and
+                        (not recent or (self.root/'classification'/(k+'.json')).is_file()))
+            if not refresh and any(confirmed(k) for k in prior_keys):continue
+            identity=input_key(6) if paired else previous
+            if paired and not recent and any(k in cache for k in prior_keys):continue
             cached=cache.get(identity)
+            if recent and cached and cached['decision']=='confirmed' and not confirmed(identity):
+                cached=None
             if cached and not (refresh and cached['decision']=='confirmed'):
                 if not recent or cached['decision']=='confirmed':continue
                 # A complete formal pair must never silently disappear into
                 # the general queue of unrelated unclassified announcements.
                 if not cached.get('retry_at') or now<datetime.fromisoformat(cached['retry_at']):
                     attention.append({'stock_code':code,'reason':cached.get('reason','offer_pair_unresolved'),
-                                      'input_sha256':identity,'retry_at':cached.get('retry_at')})
+                                      'input_sha256':identity,'retry_at':cached.get('retry_at'),
+                                      'details':cached.get('details',[])})
                     continue
             if any(state['download_failures'].get(e['event_id']) and now<datetime.fromisoformat(state['download_failures'][e['event_id']]['retry_at']) for e in material):continue
             if processed>=self.settings.max_classification_groups:break
@@ -354,8 +364,17 @@ class LocalService:
             if recent and decision['decision']!='confirmed':
                 attempt=(cached or {}).get('attempts',0)+1
                 delay=(300,900,3600,21600)[min(attempt,4)-1]
-                record.update(attempts=attempt,retry_at=(now+timedelta(seconds=delay)).isoformat())
-                attention.append({'stock_code':code,'reason':decision['reason'],
+                # A complete pair published this morning must not wait six
+                # hours after a format failure. HTTP Retry-After is separate.
+                hk_now=now.astimezone(timezone(timedelta(hours=8)))
+                if hk_now.date().isoformat() in dates and hk_now.hour < 12:
+                    delay=min(delay,900)
+                details=sorted({reason for a in decision.get('audit',[]) for reason in
+                                [a.get('role_conflict'),a.get('rule'),*a.get('cover',{}).get('reasons',[])]
+                                if reason})
+                record.update(attempts=attempt,retry_at=(now+timedelta(seconds=delay)).isoformat(),
+                              details=details)
+                attention.append({'stock_code':code,'reason':decision['reason'],'details':details,
                                   'input_sha256':identity,'retry_at':record['retry_at']})
             cache[identity]=record
             if on_offer and kind=='offer' and decision['decision']=='confirmed':
@@ -389,6 +408,49 @@ class LocalService:
             return {'ok':True,'last_success_at':stamp}
         except (OSError,ValueError,TypeError,AttributeError,OverflowError):
             return {'ok':False,'reason':'publisher_health_unavailable'}
+    def _offer_coverage(self,db,now):
+        """Reconcile recent HKEX document pairs against actual notice receipts.
+
+        Start from observed official roles, never the output of the cover parser.
+        This is read-only. A missing or uncertain receipt cannot authorize a replay.
+        """
+        if not self.settings.offer_notice_config:
+            return []
+        since=datetime.fromisoformat(self.settings.offer_notice_enabled_since)
+        today=now.astimezone(timezone(timedelta(hours=8))).date()
+        cutoff=(today-timedelta(days=7)).isoformat()
+        links={}
+        for row in self._state('classification').get('recent_offer_links',[]):
+            if cutoff<=row['public_date']<=today.isoformat():
+                links.setdefault((row['stock_code'],row['url']),set()).add((row['public_date'],row['role']))
+        if not links:return []
+        groups={}
+        rows=db.execute("""SELECT e.payload,e.baseline,c.episode_id,c.document_role
+            FROM events e LEFT JOIN worker_classifications c USING(event_id)
+            WHERE json_extract(e.payload,'$.kind')='offer' AND e.baseline IN (0,2)""")
+        for row in rows:
+            event=json.loads(row['payload'])
+            key=(event['stock_code'],event['url'])
+            for day,role in links.get(key,()):
+                if role not in ('announcement','prospectus'):continue
+                group=groups.setdefault((day,key[0]),dict(roles={},episodes={},live=False))
+                seen=datetime.fromisoformat(event['discovered_at'])
+                if row['baseline']==0 and seen>=since:group['live']=True
+                group['roles'][role]=min(seen,group['roles'].get(role,seen))
+                if row['episode_id'] and row['document_role']==role:
+                    group['episodes'].setdefault(row['episode_id'],set()).add(role)
+        confirmed={row[0] for row in db.execute("""SELECT event_id FROM deliveries
+                      WHERE channel='offer_opening_email' AND status='confirmed'""")}
+        result=[]
+        for (day,code),group in sorted(groups.items()):
+            if not group['live'] or len(group['roles'])!=2:continue
+            episodes={k for k,v in group['episodes'].items() if len(v)==2}
+            state=('confirmed' if len(episodes)==1 and episodes<=confirmed else
+                   'notice_unconfirmed' if len(episodes)==1 else 'classification_unconfirmed')
+            result.append(dict(stock_code=code,public_date=day,status=state,
+                               overdue=state!='confirmed' and now-max(group['roles'].values())>=timedelta(minutes=5)))
+        return result
+
     def _health(self,result):
         for name,value in result.items():write_json(self.root/'health-components'/(name+'.json'),{'at':_now().isoformat(),'result':value})
         components={p.stem:json.loads(p.read_text()) for p in (self.root/'health-components').glob('*.json')}
@@ -406,10 +468,16 @@ class LocalService:
                 OR (j.status='awaiting_source' AND json_extract(e.payload,'$.kind')='offer')""")]
             recovery=[dict(r) for r in c.execute("SELECT event_id,status,reason,retry_after FROM jobs WHERE status IN ('waiting_sources','awaiting_source') OR (status='pending' AND reason IS NOT NULL AND retry_after IS NOT NULL) ORDER BY retry_after,event_id")]
             counts={r['status']:r['count'] for r in c.execute('SELECT status,COUNT(*) AS count FROM jobs GROUP BY status')}
+        # Reconcile outside the schema/update transaction so a mailbox or
+        # disk issue cannot keep a write lock on the queue.
+        with self.store.connect() as c:
+            health['offer_coverage']=self._offer_coverage(c,_now())
         health['queue_counts']=counts
         health['queue_attention']=attention
         health['queue_recovery']=recovery
         health['ok']=not health['alerts'] and not classification.get('snapshot_errors') and not classification.get('offer_attention') and not health['download_failures'] and not attention and not notice.get('attention')
+        if any(pair['overdue'] for pair in health['offer_coverage']):
+            health['ok']=False
         publisher=self._publisher_health()
         if publisher is not None:
             health['publisher']=publisher

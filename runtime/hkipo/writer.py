@@ -18,7 +18,7 @@ from .quality import validate_bundle
 from .quota import quota_gate, QuotaDeferred, quota_deferral
 from .render import render_bundle
 from .visual import trusted_visuals
-from .cli_runtime import completion_summary
+from .cli_runtime import completion_summary, ModelCapacityError, terminal_model_busy
 
 
 def save_json(path, value):
@@ -161,8 +161,11 @@ def run_codex(prompt, schema, outdir, name, model="gpt-6.1-sol", effort="medium"
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
             raise RuntimeError("Writing stage timed out; saved for bounded retry")
-    completion = completion_summary((outdir / (name + ".events.jsonl")).read_text(), proc.returncode)
+    events_log = (outdir / (name + ".events.jsonl")).read_text()
+    completion = completion_summary(events_log, proc.returncode)
     save_json(completion_file, completion)
+    if not completion["success"] and terminal_model_busy(events_log):
+        raise ModelCapacityError("Model temporarily at capacity")
     if not completion["success"] or not result.is_file():
         raise RuntimeError(f"Codex stage {name} did not complete (exit {proc.returncode}); inspect local logs")
     raw_output = result.read_bytes()
@@ -541,7 +544,7 @@ def _write_article(event, pdf_paths, job_dir, skill_path, author_inputs=None,
                             trusted_visual_review_sha256s=visual_hashes,
                             scoped_visual_registry=scoped_visual_registry, scope_approval_registry=scope_approval_registry,
                             bundle_path=stage / 'draft.json', review_path=stage / 'review.json', source_mode=source_mode)
-                except QuotaDeferred:
+                except (QuotaDeferred, ModelCapacityError):
                     raise
                 except Exception as exc:
                     auto_scope_result = {'approved': False, 'reason': type(exc).__name__, 'message': str(exc)}

@@ -21,6 +21,23 @@ class WorkerTests(unittest.TestCase):
     def tearDown(self):self.tmp.cleanup()
     def confirm(self,e,role,issuer='common_equity',episode='offer-20261120'):
         self.store.confirm_classification(e.event_id,issuer,{'offer':'ipo_offer','allotment':'ipo_allotment','exception':'ipo_exception'}[e.kind],role,episode)
+    def test_model_capacity_wait_is_not_a_permanent_article_failure(self):
+        from hkipo.cli_runtime import ModelCapacityError
+        a,p=event(1),event(2)
+        self.store.ingest([a,p]);self.confirm(a,'announcement');self.confirm(p,'prospectus')
+        self.writer.side_effect=[ModelCapacityError() for _ in range(4)]+[{'status':'ready_for_delivery'}]
+        for _ in range(4):
+            before=datetime.now(timezone.utc)
+            result=self.worker.run_one()
+            self.assertEqual((result['status'],result['reason']),('awaiting_source','model_capacity'))
+            for row in self.store.jobs():
+                self.assertEqual(row['attempts'],1)
+                self.assertGreaterEqual((datetime.fromisoformat(row['retry_after'])-before).total_seconds(),299)
+            self.assertIsNone(self.store.claim_job_group('too-early'))
+            with self.store.connect() as db:db.execute('UPDATE jobs SET retry_after=NULL')
+        self.assertEqual(self.worker.run_one()['status'],'ready_for_delivery')
+        self.assertEqual(len(self.store.jobs('ready_for_delivery')),2)
+
     def test_announcement_waits_then_pairs_existing_same_episode(self):
         a=event(1);p=event(2);self.store.ingest([a]);self.confirm(a,'announcement')
         self.assertEqual(self.worker.run_one()['status'],'waiting_sources');self.writer.assert_not_called()

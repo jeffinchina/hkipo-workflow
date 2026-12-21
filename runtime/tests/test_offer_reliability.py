@@ -86,7 +86,7 @@ class OfferReliabilityTests(unittest.TestCase):
         return json.dumps(dict(recordCnt=len(self.rows), loadedRecord=len(page),
                                hasNextRow=len(page) < len(self.rows), result=json.dumps(page)))
 
-    def add_pdf(self, code, prospectus, *, show_date=True, cover_offset=0):
+    def add_pdf(self, code, prospectus, *, show_date=True, cover_offset=0, variant=False, preliminary=None):
         number = int(code) * 2 + int(prospectus)
         link = self.now.strftime('/listedco/listconews/sehk/%Y/%m%d/') + f'{number}_c.pdf'
         self.rows.append(dict(NEWS_ID=str(number), FILE_LINK=link, STOCK_CODE=code,
@@ -99,9 +99,22 @@ class OfferReliabilityTests(unittest.TestCase):
             page = doc.new_page()
             label = ' '.join(code) if int(code) % 2 else code
             role = 'IMPORTANT NOTICE\n342C' if prospectus else 'This announcement is not a prospectus'
-            page.insert_text((35, 45), f'Example {code} Limited\n(incorporated in Hong Kong)\n'
-                             f'Stock Code: {label}\nGLOBAL OFFERING\nNumber of Offer Shares\n'
-                             f'payable in full on application\n{role}')
+            if variant:
+                company = f'示例（測試）{code}股份有限公司'
+                if prospectus:
+                    company = '（' + company + '）'
+                paragraphs = [company, '（於中國註冊成立的股份有限公司）', f'股份代號﹕{code}',
+                              '全球發', '售', '香港發售股份數目', '申請時繳足', '重要提示', '第342C條']
+                if not prospectus:
+                    paragraphs += ['除本公告另有界定外，本公告所用詞彙與本公司刊發的招股章程相同。',
+                                   '本公告僅供參考，並不構成收購、購買或認購證券的邀請或要約。']
+                if preliminary:
+                    paragraphs.insert(0, preliminary)
+                page.insert_text((30, 30), '\n'.join(paragraphs), fontname='china-t', fontsize=9)
+            else:
+                page.insert_text((35, 45), f'Example {code} Limited\n(incorporated in Hong Kong)\n'
+                                 f'Stock Code: {label}\nGLOBAL OFFERING\nNumber of Offer Shares\n'
+                                 f'payable in full on application\n{role}')
             day = self.now + timedelta(days=cover_offset)
             weekday = '一二三四五六日'[day.weekday()]
             page.insert_text((35, 210), day.strftime('%Y 年 %m 月 %d 日') + f'（星期{weekday}）',
@@ -187,7 +200,7 @@ class OfferReliabilityTests(unittest.TestCase):
         codes = [str(80000 + i) for i in range(100)]
         for prospectus in (False, True):
             for code in codes:
-                self.add_pdf(code, prospectus)
+                self.add_pdf(code, prospectus, variant=int(code) % 4 == 0)
         self.assertEqual(len(set(self.pdfs.values())), 200)
         result = self.run_pipeline()
         self.assertEqual(self.requests[-2:], [100, 200])
@@ -256,6 +269,73 @@ class OfferReliabilityTests(unittest.TestCase):
             self.assertEqual(self.timeline[code][:2], ['notice', 'write'])
         self.assertEqual(self.timeline['81001'].count('notice'), 2)
         self.assertEqual(self.timeline['81002'].count('notice'), 1)
+
+    def test_alternate_formal_notice_and_bilingual_name_not_confused_with_hearing(self):
+        for n, preliminary in enumerate((None, '聆 訊 後 資 料 集', 'PHIP', '申請版本', '通過聆訊')):
+            code = str(82010+n)
+            self.add_pdf(code, False, variant=True)
+            self.add_pdf(code, True, variant=True, preliminary=preliminary)
+        result = self.run_pipeline()
+        self.assertEqual([code for code, msg in self.discoveries], ['82010'])
+        self.assertEqual(self.timeline['82010'], ['notice','write'])
+        notice = self.discoveries[0][1].get_content().replace('\r\n','\n')
+        self.assertIn('示例(測試)82010股份有限公司', notice)
+        self.assertIn('正式发售公告\nhttps://', notice)
+        self.assertIn('招股书\nhttps://', notice)
+        waiting = result['classification']['offer_attention']
+        self.assertEqual(len(waiting), 4)
+        for item in waiting:
+            self.assertTrue(any(e.startswith('excluded_cover_type:') for e in item['details']))
+        self.assertEqual(self.writer.call_count, 1)
+        self.restart()
+        self.now += timedelta(minutes=1)
+        self.assertEqual(self.service.classify_cycle(self.now)['offer_attention'], waiting)
+        self.assertFalse(self.notices.cycle(self.now)['results'])
+
+    def test_compare_official_pairs_to_receipts_even_if_the_parser_or_mailer_stalls(self):
+        for code in ('82030','82031'):
+            self.add_pdf(code,False)
+            self.add_pdf(code,True,cover_offset=int(code=='82031'))
+        self.add_pdf('82032',False)
+        self.service.cycle(now=self.now, classify=True)
+        def coverage(after):
+            with self.store.connect() as db:
+                return {r['stock_code']:(r['status'],r['overdue']) for r in
+                        self.service._offer_coverage(db,self.now+timedelta(minutes=after))}
+        self.assertEqual(coverage(4),{'82030':('notice_unconfirmed',False),
+                                      '82031':('classification_unconfirmed',False)})
+        self.assertTrue(all(overdue for state,overdue in coverage(5).values()))
+        self.notices.cycle(self.now)
+        self.assertEqual(coverage(5),{'82030':('confirmed',False),
+                                      '82031':('classification_unconfirmed',True)})
+        self.assertEqual(len(self.discoveries),1)
+
+    def test_missing_classification_file_rebuilt_without_replaying_delivery(self):
+        for prospectus in (False,True):
+            self.add_pdf('82035',prospectus)
+        self.run_pipeline()
+        path, = (self.root/'classification').glob('*.json')
+        path.unlink()
+        self.restart()
+        self.now+=timedelta(minutes=1)
+        result=self.run_pipeline()
+        self.assertTrue(path.is_file())
+        self.assertEqual(result['classification']['decisions'][0]['decision'],'confirmed')
+        self.assertEqual(self.timeline['82035'],['notice','write'])
+
+    def test_morning_unresolved_pair_rechecks_in_quarter_hour_and_recovers(self):
+        self.add_pdf('82020', False)
+        self.add_pdf('82020', True, cover_offset=1)
+        for interval in (5, 15, 15, 15):
+            result = self.run_pipeline()
+            pending, = result['classification']['offer_attention']
+            self.assertEqual(datetime.fromisoformat(pending['retry_at']), self.now+timedelta(minutes=interval))
+            self.assertFalse(self.discoveries)
+            self.now += timedelta(minutes=interval)
+        self.rows.pop()
+        self.add_pdf('82020', True)
+        self.run_pipeline()
+        self.assertEqual(self.timeline['82020'], ['notice','write'])
 
     def test_bad_cover_and_invalid_download_back_off_then_recover_same_urls(self):
         for code in ('82001', '82002'):

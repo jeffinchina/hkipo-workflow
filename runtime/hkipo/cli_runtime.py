@@ -11,6 +11,25 @@ DESKTOP_CLI = Path('/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/c
 MODEL = 'gpt-6.1-sol'
 
 
+class ModelCapacityError(RuntimeError):
+    """The CLI exhausted its own retries for a temporarily busy model."""
+
+
+def terminal_model_busy(jsonl):
+    # Temporary reconnects followed by success (or a different error) do not
+    # qualify. Never classify text from a tool result or from the manuscript.
+    lines = jsonl.rstrip().rsplit('\n', 1)
+    try:
+        last = json.loads(lines[-1])
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(last, dict) or last.get('type') not in ('error', 'turn.failed'):
+        return False
+    error = last.get('error', last)
+    message = error.get('message') if isinstance(error, dict) else error
+    return isinstance(message, str) and 'selected model is at capacity' in message.lower()
+
+
 def cli_candidates(explicit=None):
     """Return deduplicated existing paths; caller must explicitly select/probe one."""
     paths = [explicit] if explicit else [shutil.which('codex'), DESKTOP_CLI]

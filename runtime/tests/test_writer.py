@@ -35,6 +35,25 @@ class WriterTests(unittest.TestCase):
         script.chmod(0o700)
         return str(script)
 
+    def test_capacity_requires_explicit_terminal_cli_error(self):
+        from hkipo.cli_runtime import ModelCapacityError, terminal_model_busy
+        busy = "Selected model is at capacity. Please try a different model."
+        transient = json.dumps({"type":"error", "message":"Reconnecting... 1/5 ("+busy+")"})+"\n"
+        self.assertFalse(terminal_model_busy(transient+json.dumps({"type":"turn.completed"})))
+        self.assertFalse(terminal_model_busy(transient+json.dumps({"type":"turn.failed","error":{"message":"unauthorized"}})))
+        self.assertFalse(terminal_model_busy(json.dumps({"type":"item.completed","message":busy})))
+        self.assertFalse(terminal_model_busy("invalid"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = Path(self.fake_cli(root, completed=False))
+            final = json.dumps({"type":"turn.failed","error":{"message":busy}})
+            with binary.open('a') as out:
+                out.write("print("+repr(final)+")\n")
+            with patch("hkipo.writer.quota_gate", return_value={"allowed":True}):
+                with self.assertRaises(ModelCapacityError):
+                    run_codex("test", {"type":"object"}, root / "run", "review", executable=str(binary), timeout=10)
+            self.assertFalse((root/"run"/"review.input-sha256").exists())
+
     def test_actual_image_argument_and_complete_jsonl_required(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp);image = root / "page.png";image.write_bytes(b"fake-image-fixture")

@@ -50,6 +50,16 @@ class OfferNoticeTests(unittest.TestCase):
         (self.root/f'{episode}.json').write_text(json.dumps({'decision':'confirmed','prospectus_public_date':'2026-11-27',
               'episode_id':episode,'stock_code':code,'issuer':'測試公司','audit':audit}))
 
+    def test_progress_distinguishes_peer_wait_from_missing_official_offer(self):
+        from hkipo.offer_article_status import current_article
+        self.add('09812')
+        with self.store.connect() as db:
+            db.execute("UPDATE jobs SET status='awaiting_source',reason='peer_sources_unavailable'")
+        message,article=current_article(self.store,'offer-09812')
+        self.assertIsNone(article)
+        self.assertIn('正式招股文件已确认',message)
+        self.assertIn('同行估值资料',message)
+
     def test_verified_today_notice_sends_once_without_writer_or_article(self):
         self.add('09991');self.add('09992',historic=True);self.add('09993',baseline=True)
         result=self.notices.cycle(self.now)
@@ -61,6 +71,17 @@ class OfferNoticeTests(unittest.TestCase):
         self.assertIn('新股分析流程已进入处理队列',message.get_content())
         self.assertEqual(self.worker().cycle(self.now)['results'],[])
         self.sender.assert_called_once()
+
+    def test_both_role_links_and_confirmed_closing_date_appear_in_reminder(self):
+        self.add('09811', opening='2026年11月27日\n截止辦理申請登記 . . . 2026年12月1日')
+        self.notices.cycle(self.morning())
+        self.notices.cycle(self.morning()+timedelta(minutes=15))
+        self.assertEqual(self.sender.call_count, 2)
+        for call in self.sender.call_args_list:
+            text=call.args[1].get_content().replace('\r\n','\n')
+            self.assertIn('香港公开发售截止登记日为 2026-12-01', text)
+            self.assertIn('正式发售公告\nhttps://www1.hkexnews.hk/listedco/098110.pdf', text)
+            self.assertIn('招股书\nhttps://www1.hkexnews.hk/listedco/098111.pdf', text)
 
     def test_separate_registration_date_is_excluded_and_conflict_blocks_only_date_reminders(self):
         dates=opening_dates('香港公開發售開始 . . .\n2026年11月27日\n香港公開發售開始辦理認購申請登記. . . 2026年12月2日')
